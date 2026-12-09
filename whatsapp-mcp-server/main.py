@@ -1,5 +1,13 @@
-from typing import List, Dict, Any, Optional
+import base64
+import json
+import mimetypes
+import os
+import shutil
+import subprocess
+from typing import List, Dict, Any, Optional, Union
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import AudioContent, ImageContent, TextContent
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -19,7 +27,21 @@ from whatsapp import (
 )
 
 # Initialize FastMCP server
-mcp = FastMCP("whatsapp")
+def _build_transport_security() -> Optional[TransportSecuritySettings]:
+    allowed_hosts_raw = os.environ.get("MCP_ALLOWED_HOSTS", "").strip()
+    if allowed_hosts_raw:
+        allowed_hosts = [h.strip() for h in allowed_hosts_raw.split(",") if h.strip()]
+        return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=allowed_hosts)
+    if os.environ.get("MCP_DISABLE_DNS_REBINDING_PROTECTION", "").lower() in ("1", "true", "yes"):
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    return None
+
+mcp = FastMCP(
+    "whatsapp",
+    host=os.environ.get("MCP_HOST", "127.0.0.1"),
+    port=int(os.environ.get("MCP_PORT", "8000")),
+    transport_security=_build_transport_security(),
+)
 
 @mcp.tool(structured_output=False)
 def search_contacts(query: str) -> List[Dict[str, Any]]:
@@ -230,30 +252,258 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
         "message": status_message
     }
 
+STORE_DIR = os.path.realpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whatsapp-bridge", "store")
+)
+MAX_INLINE_IMAGE_BYTES = 750 * 1024
+MAX_INLINE_AUDIO_BYTES = 5 * 1024 * 1024
+MAX_RESOURCE_BYTES = 10 * 1024 * 1024
+
+
+def _validate_identifier(value: str, field_name: str) -> str:
+    """Reject empty or path-traversal-like identifiers."""
+    if not value or not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a non-empty string")
+    if "\x00" in value or "/" in value or "\\" in value or ".." in value:
+        raise ValueError(f"Invalid {field_name}: path traversal characters are not allowed")
+    return value
+
+
+def _resolve_store_path(file_path: Optional[str]) -> Optional[str]:
+    """Resolve file_path and ensure it stays inside STORE_DIR."""
+    if not file_path:
+        return None
+    real_path = os.path.realpath(file_path)
+    try:
+        if os.path.commonpath([real_path, STORE_DIR]) != STORE_DIR:
+            return None
+    except ValueError:
+        return None
+    if not os.path.isfile(real_path):
+        return None
+    return real_path
+
+
+def _guess_mime_type(file_path: str) -> str:
+    ext = os.path.splitext(file_path)[1].lower()
+    overrides = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".ogg": "audio/ogg",
+        ".opus": "audio/opus",
+        ".mp3": "audio/mpeg",
+        ".pdf": "application/pdf",
+    }
+    if ext in overrides:
+        return overrides[ext]
+    guessed, _ = mimetypes.guess_type(file_path)
+    return guessed or "application/octet-stream"
+
+
+def _run_ffmpeg_to_bytes(args: List[str]) -> Optional[bytes]:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except Exception:
+        return None
+    return None
+
+
+def _image_to_content(file_path: str, mime_type: str) -> Optional[ImageContent]:
+    """Read an image file (resizing/compressing via ffmpeg if oversized) as ImageContent."""
+    try:
+        size = os.path.getsize(file_path)
+        if size <= MAX_INLINE_IMAGE_BYTES and mime_type in (
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "image/gif",
+        ):
+            with open(file_path, "rb") as f:
+                data = f.read()
+            out_mime = mime_type
+        else:
+            compressed = _run_ffmpeg_to_bytes(
+                [
+                    "-y",
+                    "-i",
+                    file_path,
+                    "-vf",
+                    "scale='min(1600,iw)':-2",
+                    "-q:v",
+                    "4",
+                    "-f",
+                    "image2",
+                    "-vcodec",
+                    "mjpeg",
+                    "pipe:1",
+                ]
+            )
+            if compressed:
+                data = compressed
+                out_mime = "image/jpeg"
+            elif size <= MAX_RESOURCE_BYTES:
+                with open(file_path, "rb") as f:
+                    data = f.read()
+                out_mime = mime_type
+            else:
+                return None
+
+        return ImageContent(
+            type="image",
+            data=base64.b64encode(data).decode("ascii"),
+            mimeType=out_mime,
+        )
+    except Exception:
+        return None
+
+
+def _video_thumbnail_content(file_path: str) -> Optional[ImageContent]:
+    """Extract a representative JPEG frame from a video file using ffmpeg."""
+    for seek in ("00:00:01", "00:00:00"):
+        frame = _run_ffmpeg_to_bytes(
+            [
+                "-y",
+                "-ss",
+                seek,
+                "-i",
+                file_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(1280,iw)':-2",
+                "-q:v",
+                "4",
+                "-f",
+                "image2",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ]
+        )
+        if frame:
+            return ImageContent(
+                type="image",
+                data=base64.b64encode(frame).decode("ascii"),
+                mimeType="image/jpeg",
+            )
+    return None
+
+
+def _audio_to_content(file_path: str, mime_type: str) -> Optional[AudioContent]:
+    """Read an audio file (within size limits) as MCP AudioContent."""
+    try:
+        if os.path.getsize(file_path) > MAX_INLINE_AUDIO_BYTES:
+            return None
+        with open(file_path, "rb") as f:
+            data = f.read()
+        return AudioContent(
+            type="audio",
+            data=base64.b64encode(data).decode("ascii"),
+            mimeType=mime_type,
+        )
+    except Exception:
+        return None
+
+
+@mcp.resource("whatsapp://media/{chat_jid}/{message_id}")
+def read_media_resource(chat_jid: str, message_id: str) -> bytes:
+    """Read downloaded WhatsApp media bytes for a message via MCP resources."""
+    _validate_identifier(chat_jid, "chat_jid")
+    _validate_identifier(message_id, "message_id")
+    file_path = whatsapp_download_media(message_id, chat_jid)
+    safe_path = _resolve_store_path(file_path)
+    if not safe_path:
+        raise ValueError("Media not found or outside allowed store directory")
+    size = os.path.getsize(safe_path)
+    if size > MAX_RESOURCE_BYTES:
+        raise ValueError(f"Media file exceeds {MAX_RESOURCE_BYTES} byte limit ({size} bytes)")
+    with open(safe_path, "rb") as f:
+        return f.read()
+
+
 @mcp.tool(structured_output=False)
-def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
-    """Download media from a WhatsApp message and get the local file path.
-    
+def download_media(
+    message_id: str,
+    chat_jid: str,
+    inline: bool = True,
+) -> Union[Dict[str, Any], List[Union[TextContent, ImageContent, AudioContent]]]:
+    """Download media from a WhatsApp message and return it for remote or local inspection.
+
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
-    
+        inline: If True (default), include MCP ImageContent inline for images,
+            AudioContent inline for voice recordings/audio, and a representative
+            JPEG keyframe thumbnail for videos when ffmpeg is available.
+
     Returns:
-        A dictionary containing success status, a status message, and the file path if successful
+        Metadata containing success, message, file_path, mime_type, size_bytes, and
+        resource_uri (`whatsapp://media/{chat_jid}/{message_id}` for `read_resource`),
+        plus inline ImageContent or AudioContent when inline=True.
     """
-    file_path = whatsapp_download_media(message_id, chat_jid)
-    
-    if file_path:
-        return {
-            "success": True,
-            "message": "Media downloaded successfully",
-            "file_path": file_path
-        }
-    else:
+    try:
+        _validate_identifier(message_id, "message_id")
+        _validate_identifier(chat_jid, "chat_jid")
+    except ValueError as e:
         return {
             "success": False,
-            "message": "Failed to download media"
+            "message": str(e),
         }
+
+    file_path = whatsapp_download_media(message_id, chat_jid)
+    safe_path = _resolve_store_path(file_path)
+
+    if not safe_path:
+        return {
+            "success": False,
+            "message": "Failed to download media",
+        }
+
+    mime_type = _guess_mime_type(safe_path)
+    size_bytes = os.path.getsize(safe_path)
+    meta: Dict[str, Any] = {
+        "success": True,
+        "message": "Media downloaded successfully",
+        "file_path": safe_path,
+        "mime_type": mime_type,
+        "size_bytes": size_bytes,
+        "resource_uri": f"whatsapp://media/{chat_jid}/{message_id}",
+    }
+
+    if inline:
+        if mime_type.startswith("image/"):
+            image_content = _image_to_content(safe_path, mime_type)
+            if image_content is not None:
+                meta["inline_image_included"] = True
+                return [TextContent(type="text", text=json.dumps(meta)), image_content]
+        elif mime_type.startswith("audio/"):
+            audio_content = _audio_to_content(safe_path, mime_type)
+            if audio_content is not None:
+                meta["inline_audio_included"] = True
+                return [TextContent(type="text", text=json.dumps(meta)), audio_content]
+        elif mime_type.startswith("video/"):
+            thumb_content = _video_thumbnail_content(safe_path)
+            if thumb_content is not None:
+                meta["thumbnail_included"] = True
+                return [TextContent(type="text", text=json.dumps(meta)), thumb_content]
+
+    return meta
 
 @mcp.tool(structured_output=False)
 def get_group_participants(chat_jid: str) -> Dict[str, Any]:
@@ -286,19 +536,38 @@ def edit_message(chat_jid: str, message_id: str, new_message: str) -> Dict[str, 
     }
 
 @mcp.tool(structured_output=False)
-def get_profile_picture(jid: str, preview: bool = False, download: bool = True) -> Dict[str, Any]:
+def get_profile_picture(
+    jid: str,
+    preview: bool = False,
+    download: bool = True,
+    inline: bool = True,
+) -> Union[Dict[str, Any], List[Union[TextContent, ImageContent]]]:
     """Get a WhatsApp user's or group's profile picture URL and download it locally.
-    
+
     Args:
         jid: Phone number (e.g., "972545417509") or JID (e.g., "972545417509@s.whatsapp.net", "@lid", or "@g.us")
         preview: If True, fetch thumbnail preview instead of full-resolution image (default False)
         download: If True, download the image to whatsapp-bridge/store/profile_pictures/ and return file_path (default True)
-    
+        inline: If True (default) and download=True, include MCP ImageContent inline for remote inspection.
+
     Returns:
-        A dictionary containing success status, jid, id, type, url, and local file_path
+        Metadata containing success status, jid, id, type, url, and local file_path,
+        plus inline ImageContent when download=True and inline=True.
     """
-    return whatsapp_get_profile_picture(jid, preview=preview, download=download)
+    result = whatsapp_get_profile_picture(jid, preview=preview, download=download)
+    if inline and result.get("success") and result.get("file_path"):
+        safe_path = _resolve_store_path(result.get("file_path"))
+        if safe_path:
+            mime_type = _guess_mime_type(safe_path)
+            img = _image_to_content(safe_path, mime_type)
+            if img is not None:
+                return [
+                    TextContent(type="text", text=json.dumps(result)),
+                    img,
+                ]
+    return result
 
 if __name__ == "__main__":
     # Initialize and run the server
-    mcp.run(transport='stdio')
+    transport = os.environ.get("MCP_TRANSPORT", "stdio")
+    mcp.run(transport=transport)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,9 +48,10 @@ type Message struct {
 }
 
 var (
-	bridgeStartTime = time.Now()
-	botSentIDs      sync.Map
-	chatAgyLocks    sync.Map
+	bridgeStartTime      = time.Now()
+	botSentIDs           sync.Map
+	chatAgyLocks         sync.Map
+	groupTagSyncCooldown sync.Map
 )
 
 func getAgyTriggerPrefix() string {
@@ -119,7 +121,7 @@ func runAgyAndReply(client *whatsmeow.Client, chatJID, chatName, prompt string, 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, agyBin, "-p", fullPrompt, "--output-format", "text")
+	cmd := exec.CommandContext(ctx, agyBin, "-p", fullPrompt, "--output-format", "json", "--dangerously-skip-permissions")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -127,7 +129,24 @@ func runAgyAndReply(client *whatsmeow.Client, chatJID, chatName, prompt string, 
 	logger.Infof("Running !agy trigger in %s", chatJID)
 	runErr := cmd.Run()
 
-	reply := strings.TrimSpace(stdout.String())
+	var agyResult struct {
+		Status   string `json:"status"`
+		Response string `json:"response"`
+		Error    string `json:"error"`
+	}
+	rawOut := strings.TrimSpace(stdout.String())
+	reply := ""
+	if rawOut != "" && json.Unmarshal([]byte(rawOut), &agyResult) == nil {
+		reply = strings.TrimSpace(agyResult.Response)
+		if reply == "" && agyResult.Error != "" {
+			reply = fmt.Sprintf("agy error (%s): %s", agyResult.Status, agyResult.Error)
+		} else if reply == "" && agyResult.Status != "" && agyResult.Status != "SUCCESS" {
+			reply = fmt.Sprintf("agy finished with status: %s", agyResult.Status)
+		}
+	} else {
+		reply = rawOut
+	}
+
 	if reply == "" {
 		errText := strings.TrimSpace(stderr.String())
 		if runErr != nil {
@@ -135,6 +154,8 @@ func runAgyAndReply(client *whatsmeow.Client, chatJID, chatName, prompt string, 
 			if errText != "" {
 				reply = fmt.Sprintf("agy error: %v (%s)", runErr, errText)
 			}
+		} else if errText != "" {
+			reply = fmt.Sprintf("agy stderr: %s", errText)
 		} else {
 			reply = "(agy returned an empty response)"
 		}
@@ -278,9 +299,11 @@ func (store *MessageStore) UpdateMessageContent(id, chatJID, content string) err
 	return err
 }
 
-// UpsertGroupMemberTag stores or updates a member's group tag in group_member_tags
+// UpsertGroupMemberTag stores or updates a member's group tag in group_member_tags.
+// Empty tags are ignored so sync/backfill responses never overwrite existing non-empty tags.
 func (store *MessageStore) UpsertGroupMemberTag(chatJID, userJID, tag string, updatedAt int64) error {
-	if chatJID == "" || userJID == "" {
+	tag = strings.TrimSpace(tag)
+	if chatJID == "" || userJID == "" || tag == "" {
 		return nil
 	}
 	_, err := store.db.Exec(
@@ -293,6 +316,49 @@ func (store *MessageStore) UpsertGroupMemberTag(chatJID, userJID, tag string, up
 		chatJID, userJID, tag, updatedAt,
 	)
 	return err
+}
+
+// GetLatestMessageAnchor returns the newest stored message ID, is_from_me, and timestamp for a chat.
+func (store *MessageStore) GetLatestMessageAnchor(chatJID string) (string, bool, time.Time, bool) {
+	var msgID string
+	var isFromMe bool
+	var ts time.Time
+	err := store.db.QueryRow(
+		`SELECT id, is_from_me, timestamp FROM messages
+		 WHERE chat_jid = ? AND id != ''
+		 ORDER BY timestamp DESC LIMIT 1`,
+		chatJID,
+	).Scan(&msgID, &isFromMe, &ts)
+	if err != nil || msgID == "" {
+		return "", false, time.Time{}, false
+	}
+	return msgID, isFromMe, ts, true
+}
+
+// ListGroupsNeedingTagBackfill returns group JIDs that have messages but no stored member tags yet.
+func (store *MessageStore) ListGroupsNeedingTagBackfill() ([]string, error) {
+	rows, err := store.db.Query(
+		`SELECT DISTINCT m.chat_jid
+		 FROM messages m
+		 WHERE m.chat_jid LIKE '%@g.us'
+		   AND NOT EXISTS (
+			   SELECT 1 FROM group_member_tags t
+			   WHERE t.chat_jid = m.chat_jid AND t.member_tag != ''
+		   )`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var jids []string
+	for rows.Next() {
+		var jid string
+		if err := rows.Scan(&jid); err == nil && jid != "" {
+			jids = append(jids, jid)
+		}
+	}
+	return jids, nil
 }
 
 // GetGroupMemberTags returns a map of user_jid (and user part) -> member_tag for a group
@@ -497,7 +563,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 
 		// Determine media type and mime type based on file extension
-		fileExt := strings.ToLower(mediaPath[strings.LastIndex(mediaPath, ".")+1:])
+		fileExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(mediaPath), "."))
 		var mediaType whatsmeow.MediaType
 		var mimeType string
 
@@ -536,7 +602,36 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
+			switch fileExt {
+			case "pdf":
+				mimeType = "application/pdf"
+			case "txt":
+				mimeType = "text/plain"
+			case "csv":
+				mimeType = "text/csv"
+			case "json":
+				mimeType = "application/json"
+			case "zip":
+				mimeType = "application/zip"
+			case "doc":
+				mimeType = "application/msword"
+			case "docx":
+				mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+			case "xls":
+				mimeType = "application/vnd.ms-excel"
+			case "xlsx":
+				mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+			default:
+				if fileExt != "" {
+					mimeType = mime.TypeByExtension("." + fileExt)
+					if idx := strings.Index(mimeType, ";"); idx > 0 {
+						mimeType = strings.TrimSpace(mimeType[:idx])
+					}
+				}
+				if mimeType == "" {
+					mimeType = "application/octet-stream"
+				}
+			}
 		}
 
 		// Upload media to WhatsApp servers
@@ -602,8 +697,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaDocument:
+			baseName := filepath.Base(mediaPath)
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				FileName:      proto.String(baseName),
+				Title:         proto.String(baseName),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -657,6 +754,15 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		filename := doc.GetFileName()
 		if filename == "" {
 			filename = "document_" + time.Now().Format("20060102_150405")
+		}
+		if filepath.Ext(filename) == "" {
+			if mt := doc.GetMimetype(); mt != "" {
+				if exts, err := mime.ExtensionsByType(mt); err == nil && len(exts) > 0 {
+					filename += exts[0]
+				} else if strings.Contains(strings.ToLower(mt), "pdf") {
+					filename += ".pdf"
+				}
+			}
 		}
 		return "document", filename,
 			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
@@ -1025,6 +1131,83 @@ func extractMemberLabel(msg *waProto.Message) *waE2E.MemberLabel {
 	return nil
 }
 
+// requestGroupHistorySync asks the primary device for an on-demand history sync batch
+// for chatJID so participant member_label entries and message ContextInfo labels are synced.
+func requestGroupHistorySync(client *whatsmeow.Client, messageStore *MessageStore, chatJID string, logger waLog.Logger) error {
+	if client == nil || !client.IsConnected() {
+		return fmt.Errorf("client not connected")
+	}
+	jid, err := types.ParseJID(chatJID)
+	if err != nil || jid.Server != types.GroupServer {
+		return fmt.Errorf("invalid group JID: %s", chatJID)
+	}
+	msgID, isFromMe, ts, ok := messageStore.GetLatestMessageAnchor(chatJID)
+	if !ok {
+		return fmt.Errorf("no message anchor in store for %s", chatJID)
+	}
+	anchor := &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     jid,
+			IsFromMe: isFromMe,
+			IsGroup:  true,
+		},
+		ID:        msgID,
+		Timestamp: ts,
+	}
+	reqMsg := client.BuildHistorySyncRequest(anchor, 50)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := client.SendPeerMessage(ctx, reqMsg); err != nil {
+		return err
+	}
+	if logger != nil {
+		logger.Infof("Requested on-demand history sync for %s (anchor=%s)", chatJID, msgID)
+	}
+	return nil
+}
+
+func maybeTriggerGroupTagSync(client *whatsmeow.Client, messageStore *MessageStore, chatJID string, logger waLog.Logger, force bool) bool {
+	if !force {
+		if lastVal, ok := groupTagSyncCooldown.Load(chatJID); ok {
+			if lastTime, ok := lastVal.(time.Time); ok && time.Since(lastTime) < 10*time.Minute {
+				return false
+			}
+		}
+	}
+	groupTagSyncCooldown.Store(chatJID, time.Now())
+	if err := requestGroupHistorySync(client, messageStore, chatJID, logger); err != nil {
+		if logger != nil {
+			logger.Warnf("On-demand history sync request failed for %s: %v", chatJID, err)
+		}
+		return false
+	}
+	return true
+}
+
+func backfillUntaggedGroups(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	time.Sleep(5 * time.Second)
+	jids, err := messageStore.ListGroupsNeedingTagBackfill()
+	if err != nil {
+		if logger != nil {
+			logger.Warnf("Failed to list groups for tag backfill: %v", err)
+		}
+		return
+	}
+	if len(jids) == 0 {
+		return
+	}
+	if logger != nil {
+		logger.Infof("Starting background member_tag backfill for %d group(s)", len(jids))
+	}
+	for _, chatJID := range jids {
+		if !client.IsConnected() {
+			return
+		}
+		maybeTriggerGroupTagSync(client, messageStore, chatJID, logger, false)
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	// Handler for sending messages
@@ -1171,6 +1354,19 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		tags, _ := messageStore.GetGroupMemberTags(chatJID)
+		forceRefresh := r.URL.Query().Get("refresh") == "true"
+		if len(tags) == 0 || forceRefresh {
+			if requested := maybeTriggerGroupTagSync(client, messageStore, chatJID, client.Log, forceRefresh); requested && len(tags) == 0 {
+				deadline := time.Now().Add(2500 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					time.Sleep(250 * time.Millisecond)
+					if refreshed, err := messageStore.GetGroupMemberTags(chatJID); err == nil && len(refreshed) > 0 {
+						tags = refreshed
+						break
+					}
+				}
+			}
+		}
 		participants := make([]GroupParticipantInfo, 0, len(groupInfo.Participants))
 		for _, p := range groupInfo.Participants {
 			pnJID := p.PhoneNumber
@@ -1270,6 +1466,31 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			ParticipantCount: len(participants),
 			Participants:     participants,
 		})
+	})
+
+	// Handler to trigger on-demand member_tag backfill via HistorySync
+	http.HandleFunc("/api/backfill-group-tags", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			ChatJID string `json:"chat_jid"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.ChatJID != "" {
+			err := requestGroupHistorySync(client, messageStore, req.ChatJID, client.Log)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]any{"success": false, "message": err.Error()})
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "Requested on-demand history sync", "chat_jid": req.ChatJID})
+			return
+		}
+		go backfillUntaggedGroups(client, messageStore, client.Log)
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "Started background backfill for untagged groups"})
 	})
 
 	// Handler for editing a previously sent message
@@ -1602,6 +1823,9 @@ func main() {
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
+	// Backfill group member tags in background for groups with no stored tags yet
+	go backfillUntaggedGroups(client, messageStore, logger)
+
 	// Start REST API server
 	startRESTServer(client, messageStore, 8080)
 
@@ -1798,6 +2022,39 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
+				// Determine sender and timestamp early so member labels can be extracted even without text/media
+				var sender string
+				isFromMe := false
+				if msg.Message.Key != nil {
+					if msg.Message.Key.FromMe != nil {
+						isFromMe = *msg.Message.Key.FromMe
+					}
+					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
+						sender = *msg.Message.Key.Participant
+					} else if isFromMe && client.Store != nil && client.Store.ID != nil {
+						sender = client.Store.ID.User
+					} else {
+						sender = jid.User
+					}
+				} else {
+					sender = jid.User
+				}
+
+				timestamp := time.Time{}
+				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
+					timestamp = time.Unix(int64(ts), 0)
+				}
+
+				if jid.Server == types.GroupServer && msg.Message.Message != nil && sender != "" {
+					if label := extractMemberLabel(msg.Message.Message); label != nil && label.GetLabel() != "" {
+						labelTS := label.GetLabelTimestamp()
+						if labelTS == 0 && !timestamp.IsZero() {
+							labelTS = timestamp.Unix()
+						}
+						_ = messageStore.UpsertGroupMemberTag(chatJID, sender, label.GetLabel(), labelTS)
+					}
+				}
+
 				// Extract text content
 				var content string
 				if msg.Message.Message != nil {
@@ -1817,30 +2074,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
 				}
 
-				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
-
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
 					continue
-				}
-
-				// Determine sender
-				var sender string
-				isFromMe := false
-				if msg.Message.Key != nil {
-					if msg.Message.Key.FromMe != nil {
-						isFromMe = *msg.Message.Key.FromMe
-					}
-					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
-						sender = *msg.Message.Key.Participant
-					} else if isFromMe {
-						sender = client.Store.ID.User
-					} else {
-						sender = jid.User
-					}
-				} else {
-					sender = jid.User
 				}
 
 				// Store message
@@ -1849,11 +2085,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					msgID = *msg.Message.Key.ID
 				}
 
-				// Get message timestamp
-				timestamp := time.Time{}
-				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
-					timestamp = time.Unix(int64(ts), 0)
-				} else {
+				if timestamp.IsZero() {
 					continue
 				}
 
