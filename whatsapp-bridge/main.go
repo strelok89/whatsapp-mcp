@@ -565,27 +565,12 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
-// unwrapMessage unwraps container message types (ephemeral, viewOnce, documentWithCaption, etc.).
+// unwrapMessage unwraps container message types (ephemeral, viewOnce, documentWithCaption, groupMentioned, etc.).
 func unwrapMessage(msg *waProto.Message) *waProto.Message {
-	for i := 0; i < 4 && msg != nil; i++ {
-		switch {
-		case msg.GetEphemeralMessage() != nil && msg.GetEphemeralMessage().GetMessage() != nil:
-			msg = msg.GetEphemeralMessage().GetMessage()
-		case msg.GetViewOnceMessage() != nil && msg.GetViewOnceMessage().GetMessage() != nil:
-			msg = msg.GetViewOnceMessage().GetMessage()
-		case msg.GetViewOnceMessageV2() != nil && msg.GetViewOnceMessageV2().GetMessage() != nil:
-			msg = msg.GetViewOnceMessageV2().GetMessage()
-		case msg.GetViewOnceMessageV2Extension() != nil && msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
-			msg = msg.GetViewOnceMessageV2Extension().GetMessage()
-		case msg.GetDocumentWithCaptionMessage() != nil && msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
-			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
-		case msg.GetGroupMentionedMessage() != nil && msg.GetGroupMentionedMessage().GetMessage() != nil:
-			msg = msg.GetGroupMentionedMessage().GetMessage()
-		default:
-			return msg
-		}
+	if msg == nil {
+		return nil
 	}
-	return msg
+	return events.UnwrapMessage(msg)
 }
 
 // Extract text content from a message
