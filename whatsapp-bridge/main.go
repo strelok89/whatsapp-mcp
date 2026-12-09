@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -877,6 +878,15 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 				}
 			}
 		}
+
+		// Opt-in automatic voice transcription via Gemini API
+		if mediaType == "audio" && isAutoTranscribeEnabled() {
+			go func(id, chat string) {
+				if _, err := transcribeAndStoreAudio(client, messageStore, id, chat, logger); err != nil && logger != nil {
+					logger.Warnf("Auto-transcribe failed for %s in %s: %v", id, chat, err)
+				}
+			}(msg.Info.ID, chatJID)
+		}
 	}
 }
 
@@ -1208,6 +1218,165 @@ func backfillUntaggedGroups(client *whatsmeow.Client, messageStore *MessageStore
 	}
 }
 
+func getGeminiAPIKey() string {
+	if k := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); k != "" {
+		return k
+	}
+	return strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+}
+
+func isAutoTranscribeEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("AUTO_TRANSCRIBE_AUDIO")))
+	if v != "1" && v != "true" && v != "yes" {
+		return false
+	}
+	return getGeminiAPIKey() != ""
+}
+
+func transcribeAudioWithGemini(filePath string) (string, error) {
+	apiKey := getGeminiAPIKey()
+	if apiKey == "" {
+		return "", fmt.Errorf("GEMINI_API_KEY is not set")
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", fmt.Errorf("read audio file: %w", err)
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("audio file is empty")
+	}
+	if len(data) > 15*1024*1024 {
+		return "", fmt.Errorf("audio file exceeds 15MB inline limit (%d bytes)", len(data))
+	}
+
+	mimeType := "audio/ogg"
+	switch strings.ToLower(filepath.Ext(filePath)) {
+	case ".mp3":
+		mimeType = "audio/mpeg"
+	case ".m4a", ".mp4":
+		mimeType = "audio/mp4"
+	case ".wav":
+		mimeType = "audio/wav"
+	case ".aac":
+		mimeType = "audio/aac"
+	}
+
+	model := strings.TrimSpace(os.Getenv("GEMINI_TRANSCRIBE_MODEL"))
+	if model == "" {
+		model = "gemini-2.5-flash"
+	}
+
+	reqBody := map[string]any{
+		"contents": []map[string]any{
+			{
+				"parts": []map[string]any{
+					{
+						"inline_data": map[string]string{
+							"mime_type": mimeType,
+							"data":      base64.StdEncoding.EncodeToString(data),
+						},
+					},
+					{
+						"text": "Transcribe this voice message accurately in its original language (e.g. Hebrew, Russian, English, or mixed). Return only the transcript text, with no extra commentary.",
+					},
+				},
+			},
+		},
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", err
+	}
+
+	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", url.PathEscape(model))
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", apiKey)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("gemini API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return "", fmt.Errorf("parse gemini response: %w", err)
+	}
+
+	var parts []string
+	if len(parsed.Candidates) > 0 {
+		for _, p := range parsed.Candidates[0].Content.Parts {
+			if t := strings.TrimSpace(p.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	}
+	transcript := strings.TrimSpace(strings.Join(parts, " "))
+	if transcript == "" {
+		return "", fmt.Errorf("gemini returned an empty transcript")
+	}
+	return transcript, nil
+}
+
+func transcribeAndStoreAudio(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string, logger waLog.Logger) (string, error) {
+	ok, mediaType, _, absPath, err := downloadMedia(client, messageStore, messageID, chatJID)
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("failed to download audio media")
+		}
+		return "", err
+	}
+	if mediaType != "audio" && !strings.HasSuffix(strings.ToLower(absPath), ".ogg") {
+		return "", fmt.Errorf("message %s is not audio (media_type=%s)", messageID, mediaType)
+	}
+
+	transcript, err := transcribeAudioWithGemini(absPath)
+	if err != nil {
+		return "", err
+	}
+
+	var existing string
+	_ = messageStore.db.QueryRow(
+		"SELECT COALESCE(content, '') FROM messages WHERE id = ? AND chat_jid = ?",
+		messageID, chatJID,
+	).Scan(&existing)
+
+	newContent := "[Transcript]: " + transcript
+	if trimmed := strings.TrimSpace(existing); trimmed != "" && !strings.Contains(trimmed, "[Transcript]:") {
+		newContent = trimmed + "\n[Transcript]: " + transcript
+	}
+	if err := messageStore.UpdateMessageContent(messageID, chatJID, newContent); err != nil {
+		return "", err
+	}
+	if logger != nil {
+		logger.Infof("Transcribed audio %s in %s (%d chars)", messageID, chatJID, len(transcript))
+	}
+	return transcript, nil
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	// Handler for sending messages
@@ -1491,6 +1660,35 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 		go backfillUntaggedGroups(client, messageStore, client.Log)
 		json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "Started background backfill for untagged groups"})
+	})
+
+	// Handler to transcribe a specific audio message on demand via Gemini API
+	http.HandleFunc("/api/transcribe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			MessageID string `json:"message_id"`
+			ChatJID   string `json:"chat_jid"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.MessageID == "" || req.ChatJID == "" {
+			http.Error(w, "message_id and chat_jid are required", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		transcript, err := transcribeAndStoreAudio(client, messageStore, req.MessageID, req.ChatJID, client.Log)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"success":    true,
+			"message_id": req.MessageID,
+			"chat_jid":   req.ChatJID,
+			"transcript": transcript,
+		})
 	})
 
 	// Handler for editing a previously sent message

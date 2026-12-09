@@ -159,6 +159,36 @@ You can send various media types to your WhatsApp contacts:
 
 By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
 
+#### Automatic Voice Transcription (Opt-in)
+
+You can optionally enable automatic transcription of incoming WhatsApp voice messages using the Gemini API (`gemini-2.5-flash` by default). Transcripts are saved into `messages.content` as `[Transcript]: <text>`, making voice recordings searchable via `list_messages(query=...)`.
+
+1. Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
+2. Enable the environment variables on `whatsapp-bridge`:
+   - `AUTO_TRANSCRIBE_AUDIO=true`
+   - `GEMINI_API_KEY=<YOUR_GEMINI_API_KEY>`
+   - *(Optional)* `GEMINI_TRANSCRIBE_MODEL=gemini-2.5-flash`
+
+If running `whatsapp-bridge` as a `systemd` service on Linux:
+
+```bash
+sudo mkdir -p /etc/systemd/system/whatsapp-bridge.service.d
+sudo tee /etc/systemd/system/whatsapp-bridge.service.d/transcribe.conf > /dev/null <<'EOF'
+[Service]
+Environment=AUTO_TRANSCRIBE_AUDIO=true
+Environment=GEMINI_API_KEY=YOUR_GEMINI_API_KEY
+EOF
+sudo systemctl daemon-reload && sudo systemctl restart whatsapp-bridge
+```
+
+You can also transcribe an existing voice message on demand via the bridge REST API:
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/transcribe \
+  -H "Content-Type: application/json" \
+  -d '{"message_id":"<MESSAGE_ID>","chat_jid":"<CHAT_JID>"}'
+```
+
 ## Technical Details
 
 1. Claude sends requests to the Python MCP server
