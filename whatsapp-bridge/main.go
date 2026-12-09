@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -26,11 +28,10 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
 
-	"bytes"
-
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
+	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -962,6 +963,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		if err := messageStore.MarkMessageDeleted(pm.GetKey().GetID(), chatJID, msg.Info.Timestamp); err != nil {
 			logger.Warnf("Failed to mark deleted message in DB: %v", err)
 		}
+	}
+
+	// Download and ingest shared group history bundles (WhatsApp "Group Message History")
+	if bundle := unwrapMessage(msg.Message).GetMessageHistoryBundle(); bundle != nil {
+		go ingestGroupHistoryBundle(client, messageStore, chatJID, bundle, logger)
 	}
 
 	// Extract text content
@@ -2296,6 +2302,67 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	}
 
 	return name
+}
+
+// parseGroupHistoryBundle decodes a downloaded MessageHistoryBundle payload into a HistorySync proto.
+func parseGroupHistoryBundle(data []byte, fallbackChatJID string) (*waHistorySync.HistorySync, error) {
+	rawData := data
+	if reader, err := zlib.NewReader(bytes.NewReader(data)); err == nil {
+		decompressed, readErr := io.ReadAll(reader)
+		_ = reader.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("failed to decompress group history bundle: %w", readErr)
+		}
+		rawData = decompressed
+	}
+
+	var hs waHistorySync.HistorySync
+	if err := proto.Unmarshal(rawData, &hs); err == nil && len(hs.GetConversations()) > 0 {
+		for _, conv := range hs.GetConversations() {
+			if conv != nil && (conv.ID == nil || *conv.ID == "") && fallbackChatJID != "" {
+				id := fallbackChatJID
+				conv.ID = &id
+			}
+		}
+		return &hs, nil
+	}
+
+	var conv waHistorySync.Conversation
+	if err := proto.Unmarshal(rawData, &conv); err == nil && len(conv.GetMessages()) > 0 {
+		if (conv.ID == nil || *conv.ID == "") && fallbackChatJID != "" {
+			id := fallbackChatJID
+			conv.ID = &id
+		}
+		return &waHistorySync.HistorySync{
+			Conversations: []*waHistorySync.Conversation{&conv},
+		}, nil
+	}
+
+	return nil, fmt.Errorf("group history bundle contained no conversations or messages")
+}
+
+// ingestGroupHistoryBundle downloads, parses, and stores a shared group history bundle.
+func ingestGroupHistoryBundle(client *whatsmeow.Client, messageStore *MessageStore, chatJID string, bundle *waE2E.MessageHistoryBundle, logger waLog.Logger) {
+	if client == nil || messageStore == nil || bundle == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	data, err := client.Download(ctx, bundle)
+	if err != nil {
+		logger.Warnf("Failed to download group history bundle for %s: %v", chatJID, err)
+		return
+	}
+
+	hs, err := parseGroupHistoryBundle(data, chatJID)
+	if err != nil {
+		logger.Warnf("Failed to parse group history bundle for %s: %v", chatJID, err)
+		return
+	}
+
+	logger.Infof("Ingesting group history bundle for %s (%d conversations)", chatJID, len(hs.GetConversations()))
+	handleHistorySync(client, messageStore, &events.HistorySync{Data: hs}, logger)
 }
 
 // Handle history sync events
