@@ -3,12 +3,16 @@ import json
 import mimetypes
 import os
 import shutil
+import sqlite3
 import subprocess
 from typing import List, Dict, Any, Optional, Union
+import requests
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import AudioContent, ImageContent, TextContent
 from whatsapp import (
+    MESSAGES_DB_PATH,
+    WHATSAPP_API_BASE_URL,
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
     list_chats as whatsapp_list_chats,
@@ -421,6 +425,46 @@ def _audio_to_content(file_path: str, mime_type: str) -> Optional[AudioContent]:
         return None
 
 
+def _get_existing_transcript(message_id: str, chat_jid: str) -> Optional[str]:
+    """Check if messages.db already contains a [Transcript]: entry for this message."""
+    try:
+        conn = sqlite3.connect(f"file:{MESSAGES_DB_PATH}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT content FROM messages WHERE id = ? AND chat_jid = ?",
+                (message_id, chat_jid),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row and row[0]:
+            text = row[0]
+            marker = "[Transcript]:"
+            if marker in text:
+                return text.split(marker, 1)[1].strip()
+    except Exception:
+        return None
+    return None
+
+
+def _transcribe_audio_via_bridge(message_id: str, chat_jid: str) -> tuple[Optional[str], Optional[str]]:
+    """Return cached transcript from DB or request transcription from the bridge REST API."""
+    cached = _get_existing_transcript(message_id, chat_jid)
+    if cached:
+        return cached, None
+    try:
+        resp = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/transcribe",
+            json={"message_id": message_id, "chat_jid": chat_jid},
+            timeout=50,
+        )
+        data = resp.json()
+        if resp.status_code == 200 and data.get("success") and data.get("transcript"):
+            return data["transcript"], None
+        return None, data.get("message", f"HTTP {resp.status_code}")
+    except Exception as e:
+        return None, str(e)
+
+
 @mcp.resource("whatsapp://media/{chat_jid}/{message_id}")
 def read_media_resource(chat_jid: str, message_id: str) -> bytes:
     """Read downloaded WhatsApp media bytes for a message via MCP resources."""
@@ -442,6 +486,8 @@ def download_media(
     message_id: str,
     chat_jid: str,
     inline: bool = True,
+    transcribe: bool = True,
+    return_base64: bool = False,
 ) -> Union[Dict[str, Any], List[Union[TextContent, ImageContent, AudioContent]]]:
     """Download media from a WhatsApp message and return it for remote or local inspection.
 
@@ -451,11 +497,16 @@ def download_media(
         inline: If True (default), include MCP ImageContent inline for images,
             AudioContent inline for voice recordings/audio, and a representative
             JPEG keyframe thumbnail for videos when ffmpeg is available.
+        transcribe: If True (default) and the media is audio, return a server-side
+            `transcript` string directly in the JSON response (and cache it in DB).
+        return_base64: If True and the media is audio (up to 5 MiB), include
+            `audio_base64` directly in the JSON response.
 
     Returns:
-        Metadata containing success, message, file_path, mime_type, size_bytes, and
-        resource_uri (`whatsapp://media/{chat_jid}/{message_id}` for `read_resource`),
-        plus inline ImageContent or AudioContent when inline=True.
+        Metadata containing success, message, file_path, mime_type, size_bytes,
+        resource_uri (`whatsapp://media/{chat_jid}/{message_id}`), plus `transcript`
+        for audio (when transcribe=True), `audio_base64` (when return_base64=True),
+        and inline ImageContent or AudioContent when inline=True.
     """
     try:
         _validate_identifier(message_id, "message_id")
@@ -485,6 +536,20 @@ def download_media(
         "size_bytes": size_bytes,
         "resource_uri": f"whatsapp://media/{chat_jid}/{message_id}",
     }
+
+    if mime_type.startswith("audio/"):
+        if transcribe:
+            transcript, err = _transcribe_audio_via_bridge(message_id, chat_jid)
+            if transcript:
+                meta["transcript"] = transcript
+            elif err:
+                meta["transcript_error"] = err
+        if return_base64:
+            if size_bytes <= MAX_INLINE_AUDIO_BYTES:
+                with open(safe_path, "rb") as f:
+                    meta["audio_base64"] = base64.b64encode(f.read()).decode("ascii")
+            else:
+                meta["audio_base64_error"] = f"Audio exceeds {MAX_INLINE_AUDIO_BYTES} byte limit"
 
     if inline:
         if mime_type.startswith("image/"):

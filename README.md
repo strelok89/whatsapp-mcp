@@ -161,13 +161,13 @@ By default, just the metadata of the media is stored in the local database. The 
 
 #### Automatic Voice Transcription (Opt-in)
 
-You can optionally enable automatic transcription of incoming WhatsApp voice messages using the Gemini API (`gemini-2.5-flash` by default). Transcripts are saved into `messages.content` as `[Transcript]: <text>`, making voice recordings searchable via `list_messages(query=...)`.
+You can optionally enable automatic transcription of incoming WhatsApp voice messages using the Gemini API (`gemini-flash-lite-latest` by default). Transcripts are saved into `messages.content` as `[Transcript]: <text>`, making voice recordings searchable via `list_messages(query=...)`.
 
 1. Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
 2. Enable the environment variables on `whatsapp-bridge`:
    - `AUTO_TRANSCRIBE_AUDIO=true`
    - `GEMINI_API_KEY=<YOUR_GEMINI_API_KEY>`
-   - *(Optional)* `GEMINI_TRANSCRIBE_MODEL=gemini-2.5-flash`
+   - *(Optional)* `GEMINI_TRANSCRIBE_MODEL=gemini-flash-lite-latest`
 
 If running `whatsapp-bridge` as a `systemd` service on Linux:
 

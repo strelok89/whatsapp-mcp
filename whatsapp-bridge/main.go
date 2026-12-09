@@ -234,6 +234,16 @@ func NewMessageStore() (*MessageStore, error) {
 			updated_at INTEGER,
 			PRIMARY KEY (chat_jid, user_jid)
 		);
+
+		CREATE TABLE IF NOT EXISTS message_edits (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			message_id TEXT,
+			chat_jid TEXT,
+			version INTEGER,
+			content TEXT,
+			edited_at TIMESTAMP,
+			UNIQUE(message_id, chat_jid, version)
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -245,6 +255,13 @@ func NewMessageStore() (*MessageStore, error) {
 	if err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 		db.Close()
 		return nil, fmt.Errorf("failed to migrate chats table: %v", err)
+	}
+
+	// Migrate existing messages table to include deleted_at if missing
+	_, err = db.Exec("ALTER TABLE messages ADD COLUMN deleted_at TIMESTAMP")
+	if err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		db.Close()
+		return nil, fmt.Errorf("failed to migrate messages table: %v", err)
 	}
 
 	return &MessageStore{db: db}, nil
@@ -296,6 +313,102 @@ func (store *MessageStore) UpdateMessageContent(id, chatJID, content string) err
 	_, err := store.db.Exec(
 		"UPDATE messages SET content = ? WHERE id = ? AND chat_jid = ?",
 		content, id, chatJID,
+	)
+	return err
+}
+
+// AppendMessageEdit preserves all versions of an edited message in message_edits
+// and appends the new edit to messages.content so searches and reads see every version.
+func (store *MessageStore) AppendMessageEdit(id, chatJID, editedText string, editedAt time.Time) error {
+	if id == "" || chatJID == "" || editedText == "" {
+		return nil
+	}
+	if editedAt.IsZero() {
+		editedAt = time.Now()
+	}
+
+	var existing string
+	var origTimestamp time.Time
+	err := store.db.QueryRow(
+		"SELECT COALESCE(content, ''), timestamp FROM messages WHERE id = ? AND chat_jid = ?",
+		id, chatJID,
+	).Scan(&existing, &origTimestamp)
+	if err != nil {
+		// Message wasn't in DB yet; nothing to append against
+		return nil
+	}
+
+	var maxVersion int
+	_ = store.db.QueryRow(
+		"SELECT COALESCE(MAX(version), 0) FROM message_edits WHERE message_id = ? AND chat_jid = ?",
+		id, chatJID,
+	).Scan(&maxVersion)
+
+	if maxVersion == 0 && existing != "" {
+		_, _ = store.db.Exec(
+			"INSERT OR IGNORE INTO message_edits (message_id, chat_jid, version, content, edited_at) VALUES (?, ?, 1, ?, ?)",
+			id, chatJID, existing, origTimestamp,
+		)
+		maxVersion = 1
+	}
+
+	if maxVersion > 0 {
+		var latestContent string
+		if err := store.db.QueryRow(
+			"SELECT content FROM message_edits WHERE message_id = ? AND chat_jid = ? AND version = ?",
+			id, chatJID, maxVersion,
+		).Scan(&latestContent); err == nil && latestContent == editedText {
+			return nil
+		}
+	}
+
+	nextVersion := maxVersion + 1
+	if _, err := store.db.Exec(
+		"INSERT INTO message_edits (message_id, chat_jid, version, content, edited_at) VALUES (?, ?, ?, ?, ?)",
+		id, chatJID, nextVersion, editedText, editedAt,
+	); err != nil {
+		return err
+	}
+
+	newContent := editedText
+	if strings.TrimSpace(existing) != "" {
+		newContent = existing + fmt.Sprintf("\n[Edited %s]: %s", editedAt.Format("2006-01-02 15:04:05"), editedText)
+	}
+	return store.UpdateMessageContent(id, chatJID, newContent)
+}
+
+// MarkMessageDeleted marks a message as deleted in messages.db without removing its original content.
+func (store *MessageStore) MarkMessageDeleted(id, chatJID string, deletedAt time.Time) error {
+	if id == "" || chatJID == "" {
+		return nil
+	}
+	if deletedAt.IsZero() {
+		deletedAt = time.Now()
+	}
+
+	var existing string
+	err := store.db.QueryRow(
+		"SELECT COALESCE(content, '') FROM messages WHERE id = ? AND chat_jid = ?",
+		id, chatJID,
+	).Scan(&existing)
+	if err != nil {
+		// Message wasn't in DB
+		return nil
+	}
+
+	marker := fmt.Sprintf("[Deleted %s]", deletedAt.Format("2006-01-02 15:04:05"))
+	newContent := existing
+	if !strings.Contains(existing, "[Deleted ") {
+		if strings.TrimSpace(existing) != "" {
+			newContent = existing + "\n" + marker
+		} else {
+			newContent = marker
+		}
+	}
+
+	_, err = store.db.Exec(
+		"UPDATE messages SET content = ?, deleted_at = COALESCE(deleted_at, ?) WHERE id = ? AND chat_jid = ?",
+		newContent, deletedAt, id, chatJID,
 	)
 	return err
 }
@@ -452,8 +565,32 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
+// unwrapMessage unwraps container message types (ephemeral, viewOnce, documentWithCaption, etc.).
+func unwrapMessage(msg *waProto.Message) *waProto.Message {
+	for i := 0; i < 4 && msg != nil; i++ {
+		switch {
+		case msg.GetEphemeralMessage() != nil && msg.GetEphemeralMessage().GetMessage() != nil:
+			msg = msg.GetEphemeralMessage().GetMessage()
+		case msg.GetViewOnceMessage() != nil && msg.GetViewOnceMessage().GetMessage() != nil:
+			msg = msg.GetViewOnceMessage().GetMessage()
+		case msg.GetViewOnceMessageV2() != nil && msg.GetViewOnceMessageV2().GetMessage() != nil:
+			msg = msg.GetViewOnceMessageV2().GetMessage()
+		case msg.GetViewOnceMessageV2Extension() != nil && msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
+			msg = msg.GetViewOnceMessageV2Extension().GetMessage()
+		case msg.GetDocumentWithCaptionMessage() != nil && msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
+		case msg.GetGroupMentionedMessage() != nil && msg.GetGroupMentionedMessage().GetMessage() != nil:
+			msg = msg.GetGroupMentionedMessage().GetMessage()
+		default:
+			return msg
+		}
+	}
+	return msg
+}
+
 // Extract text content from a message
 func extractTextContent(msg *waProto.Message) string {
+	msg = unwrapMessage(msg)
 	if msg == nil {
 		return ""
 	}
@@ -463,9 +600,18 @@ func extractTextContent(msg *waProto.Message) string {
 		return text
 	} else if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
 		return extendedText.GetText()
+	} else if img := msg.GetImageMessage(); img != nil && img.GetCaption() != "" {
+		return img.GetCaption()
+	} else if vid := msg.GetVideoMessage(); vid != nil && vid.GetCaption() != "" {
+		return vid.GetCaption()
+	} else if doc := msg.GetDocumentMessage(); doc != nil && doc.GetCaption() != "" {
+		return doc.GetCaption()
+	} else if poll := msg.GetPollCreationMessage(); poll != nil && poll.GetName() != "" {
+		return "[Poll]: " + poll.GetName()
+	} else if poll3 := msg.GetPollCreationMessageV3(); poll3 != nil && poll3.GetName() != "" {
+		return "[Poll]: " + poll3.GetName()
 	}
 
-	// For now, we're ignoring non-text messages
 	return ""
 }
 
@@ -519,7 +665,7 @@ func editWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, c
 		return false, fmt.Sprintf("Error editing message: %v", err)
 	}
 
-	if err := messageStore.UpdateMessageContent(messageID, recipientJID.String(), newMessage); err != nil {
+	if err := messageStore.AppendMessageEdit(messageID, recipientJID.String(), newMessage, time.Now()); err != nil {
 		fmt.Printf("Warning: edited on WhatsApp but failed to update messages.db: %v\n", err)
 	}
 
@@ -728,6 +874,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 
 // Extract media info from a message
 func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
+	msg = unwrapMessage(msg)
 	if msg == nil {
 		return "", "", "", nil, nil, nil, 0
 	}
@@ -819,9 +966,16 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if editPM != nil && editPM.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT && editPM.GetKey() != nil && editPM.GetEditedMessage() != nil {
 		editedText := extractTextContent(editPM.GetEditedMessage())
 		if editedText != "" {
-			if err := messageStore.UpdateMessageContent(editPM.GetKey().GetID(), chatJID, editedText); err != nil {
+			if err := messageStore.AppendMessageEdit(editPM.GetKey().GetID(), chatJID, editedText, msg.Info.Timestamp); err != nil {
 				logger.Warnf("Failed to update edited message in DB: %v", err)
 			}
+		}
+	}
+
+	// Handle incoming message deletions ("Delete for everyone" / REVOKE) without removing original text
+	if pm := unwrapMessage(msg.Message).GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE && pm.GetKey() != nil {
+		if err := messageStore.MarkMessageDeleted(pm.GetKey().GetID(), chatJID, msg.Info.Timestamp); err != nil {
+			logger.Warnf("Failed to mark deleted message in DB: %v", err)
 		}
 	}
 
@@ -1120,6 +1274,7 @@ type ProfilePictureResponse struct {
 
 // extractMemberLabel extracts a Group Member Tag from ProtocolMessage or message ContextInfo
 func extractMemberLabel(msg *waProto.Message) *waE2E.MemberLabel {
+	msg = unwrapMessage(msg)
 	if msg == nil {
 		return nil
 	}
@@ -1263,7 +1418,7 @@ func transcribeAudioWithGemini(filePath string) (string, error) {
 
 	model := strings.TrimSpace(os.Getenv("GEMINI_TRANSCRIBE_MODEL"))
 	if model == "" {
-		model = "gemini-2.5-flash"
+		model = "gemini-flash-lite-latest"
 	}
 
 	reqBody := map[string]any{
@@ -2256,11 +2411,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// Extract text content
 				var content string
 				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
+					content = extractTextContent(msg.Message.Message)
 				}
 
 				// Extract media info
