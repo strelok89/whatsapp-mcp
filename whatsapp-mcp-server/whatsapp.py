@@ -2,9 +2,14 @@ import sqlite3
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
+import base64
+import binascii
+import mimetypes
 import os.path
 import requests
 import json
+import tempfile
+from urllib.parse import urlparse
 import audio
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
@@ -843,7 +848,83 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         if 'conn' in locals():
             conn.close()
 
-def send_message(recipient: str, message: str) -> Tuple[bool, str]:
+def _validate_media_source(
+    media_path: Optional[str],
+    media_base64: Optional[str],
+    media_url: Optional[str],
+) -> Tuple[bool, str]:
+    provided = [
+        name
+        for name, val in (
+            ("media_path", media_path),
+            ("media_base64", media_base64),
+            ("media_url", media_url),
+        )
+        if val
+    ]
+    if len(provided) == 0:
+        return False, "One of media_path, media_base64, or media_url must be provided"
+    if len(provided) > 1:
+        return False, f"Provide only one media source, got: {', '.join(provided)}"
+    if media_path and not os.path.isfile(media_path):
+        return False, f"Media file not found: {media_path}"
+    if media_url:
+        parsed = urlparse(media_url.strip())
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return False, "media_url must be a valid http or https URL"
+    return True, ""
+
+
+def _decode_base64_media(media_base64: str) -> Tuple[bytes, Optional[str]]:
+    raw = media_base64.strip()
+    detected_mime: Optional[str] = None
+    b64_part = raw
+    if raw.lower().startswith("data:"):
+        if "," not in raw:
+            raise ValueError("Invalid data URI in media_base64: missing comma separator")
+        header, b64_part = raw[5:].split(",", 1)
+        tokens = [t.strip().lower() for t in header.split(";")]
+        if tokens and "/" in tokens[0]:
+            detected_mime = tokens[0]
+        if "base64" not in tokens:
+            raise ValueError("Invalid data URI in media_base64: expected ;base64 encoding")
+    compact = "".join(b64_part.split())
+    if not compact:
+        raise ValueError("media_base64 payload is empty")
+    try:
+        data = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid base64 media payload: {exc}") from exc
+    if not data:
+        raise ValueError("Decoded media payload is empty")
+    return data, detected_mime
+
+
+def _extension_for_mime(mime_type: Optional[str]) -> str:
+    if not mime_type:
+        return ""
+    mt = mime_type.split(";", 1)[0].strip().lower()
+    overrides = {
+        "audio/ogg": ".ogg",
+        "audio/opus": ".opus",
+        "audio/mpeg": ".mp3",
+        "audio/mp4": ".m4a",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/webm": ".webm",
+        "audio/aac": ".aac",
+        "audio/flac": ".flac",
+    }
+    if mt in overrides:
+        return overrides[mt]
+    return mimetypes.guess_extension(mt) or ""
+
+
+def send_message(
+    recipient: str,
+    message: str,
+    reply_to: Optional[str] = None,
+) -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -854,8 +935,10 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "recipient": recipient,
             "message": message,
         }
+        if reply_to:
+            payload["reply_to"] = reply_to
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=30)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -871,25 +954,43 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
+def send_file(
+    recipient: str,
+    media_path: Optional[str] = None,
+    media_base64: Optional[str] = None,
+    filename: Optional[str] = None,
+    mime_type: Optional[str] = None,
+    media_url: Optional[str] = None,
+    caption: Optional[str] = None,
+    reply_to: Optional[str] = None,
+) -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
             return False, "Recipient must be provided"
-        
-        if not media_path:
-            return False, "Media path must be provided"
-        
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-        
+
+        ok, err = _validate_media_source(media_path, media_base64, media_url)
+        if not ok:
+            return False, err
+
         url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-        
-        response = requests.post(url, json=payload)
+        payload: dict = {"recipient": recipient}
+        if media_path:
+            payload["media_path"] = media_path
+        if media_base64:
+            payload["media_base64"] = media_base64
+        if media_url:
+            payload["media_url"] = media_url
+        if filename:
+            payload["filename"] = filename
+        if mime_type:
+            payload["mime_type"] = mime_type
+        if caption:
+            payload["caption"] = caption
+        if reply_to:
+            payload["reply_to"] = reply_to
+
+        response = requests.post(url, json=payload, timeout=60)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -905,45 +1006,98 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
+def send_audio_message(
+    recipient: str,
+    media_path: Optional[str] = None,
+    media_base64: Optional[str] = None,
+    filename: Optional[str] = None,
+    mime_type: Optional[str] = None,
+    media_url: Optional[str] = None,
+    reply_to: Optional[str] = None,
+) -> Tuple[bool, str]:
+    temp_files: List[str] = []
     try:
         # Validate input
         if not recipient:
             return False, "Recipient must be provided"
-        
-        if not media_path:
-            return False, "Media path must be provided"
-        
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
 
-        if not media_path.endswith(".ogg"):
+        ok, err = _validate_media_source(media_path, media_base64, media_url)
+        if not ok:
+            return False, err
+
+        url = f"{WHATSAPP_API_BASE_URL}/send"
+        payload: dict = {"recipient": recipient}
+
+        if media_path:
+            send_path = media_path
+            if not media_path.lower().endswith(".ogg"):
+                try:
+                    send_path = audio.convert_to_opus_ogg_temp(media_path)
+                    temp_files.append(send_path)
+                except Exception as e:
+                    return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
+            payload["media_path"] = send_path
+        elif media_base64:
+            raw_bytes, data_uri_mime = _decode_base64_media(media_base64)
+            eff_mime = (mime_type or data_uri_mime or "").split(";", 1)[0].strip().lower()
+            ext = os.path.splitext(filename or "")[1].lower()
+            if not ext and eff_mime:
+                ext = _extension_for_mime(eff_mime)
+            is_ogg = ext == ".ogg" or eff_mime == "audio/ogg" or raw_bytes[:4] == b"OggS"
+            if is_ogg:
+                payload["media_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+                payload["filename"] = filename or "audio.ogg"
+                payload["mime_type"] = mime_type or "audio/ogg; codecs=opus"
+            else:
+                tmp_in = tempfile.NamedTemporaryFile(suffix=ext or ".audio", delete=False)
+                try:
+                    tmp_in.write(raw_bytes)
+                finally:
+                    tmp_in.close()
+                temp_files.append(tmp_in.name)
+                try:
+                    converted_path = audio.convert_to_opus_ogg_temp(tmp_in.name)
+                    temp_files.append(converted_path)
+                except Exception as e:
+                    return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
+                with open(converted_path, "rb") as f:
+                    payload["media_base64"] = base64.b64encode(f.read()).decode("ascii")
+                payload["filename"] = "audio.ogg"
+                payload["mime_type"] = "audio/ogg; codecs=opus"
+        elif media_url:
+            payload["media_url"] = media_url
+            if filename:
+                payload["filename"] = filename
+            if mime_type:
+                payload["mime_type"] = mime_type
+
+        if reply_to:
+            payload["reply_to"] = reply_to
+
+        response = requests.post(url, json=payload, timeout=60)
+        
+        # Check if the request was successful
+        if response.status_code == 200:
+            result = response.json()
+            return result.get("success", False), result.get("message", "Unknown response")
+        else:
+            return False, f"Error: HTTP {response.status_code} - {response.text}"
+            
+    except ValueError as e:
+        return False, str(e)
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+    except json.JSONDecodeError:
+        return False, f"Error parsing response: {response.text}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+    finally:
+        for tmp_path in temp_files:
             try:
-                media_path = audio.convert_to_opus_ogg_temp(media_path)
-            except Exception as e:
-                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
-        
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-        
-        response = requests.post(url, json=payload)
-        
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-            
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
 
 def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     """Download media from a message and return the local file path.

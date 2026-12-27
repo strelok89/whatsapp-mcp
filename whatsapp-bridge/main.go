@@ -9,15 +9,21 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"math"
 	"math/rand"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -603,15 +609,624 @@ func extractTextContent(msg *waProto.Message) string {
 
 // SendMessageResponse represents the response for the send message API
 type SendMessageResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
+	Success   bool   `json:"success"`
+	Message   string `json:"message"`
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // SendMessageRequest represents the request body for the send message API
 type SendMessageRequest struct {
-	Recipient string `json:"recipient"`
-	Message   string `json:"message"`
-	MediaPath string `json:"media_path,omitempty"`
+	Recipient   string `json:"recipient"`
+	Message     string `json:"message,omitempty"`
+	Caption     string `json:"caption,omitempty"`
+	MediaPath   string `json:"media_path,omitempty"`
+	MediaBase64 string `json:"media_base64,omitempty"`
+	MediaURL    string `json:"media_url,omitempty"`
+	Filename    string `json:"filename,omitempty"`
+	MimeType    string `json:"mime_type,omitempty"`
+	ReplyTo     string `json:"reply_to,omitempty"`
+}
+
+const (
+	maxSendRequestBodyBytes = 48 << 20 // 48 MiB JSON body (fits ~32 MiB binary media in base64)
+	maxDecodedMediaBytes    = 32 << 20 // 32 MiB raw media limit
+)
+
+type resolvedMedia struct {
+	Data     []byte
+	Filename string
+	MimeType string
+}
+
+// QuotedMessageRecord holds stored metadata needed to construct a WhatsApp quoted reply ContextInfo.
+type QuotedMessageRecord struct {
+	ID        string
+	ChatJID   string
+	Sender    string
+	Content   string
+	IsFromMe  bool
+	MediaType string
+	Filename  string
+}
+
+func (store *MessageStore) GetMessageForQuote(chatJID, messageID string) (*QuotedMessageRecord, error) {
+	if store == nil || store.db == nil {
+		return nil, fmt.Errorf("message store unavailable")
+	}
+	var rec QuotedMessageRecord
+	err := store.db.QueryRow(
+		`SELECT id, chat_jid, COALESCE(sender, ''), COALESCE(content, ''), COALESCE(is_from_me, 0), COALESCE(media_type, ''), COALESCE(filename, '')
+		 FROM messages
+		 WHERE chat_jid = ? AND id = ?
+		 LIMIT 1`,
+		chatJID, messageID,
+	).Scan(&rec.ID, &rec.ChatJID, &rec.Sender, &rec.Content, &rec.IsFromMe, &rec.MediaType, &rec.Filename)
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func optionalProtoString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return proto.String(s)
+}
+
+func buildQuotedMessageProto(rec *QuotedMessageRecord) *waProto.Message {
+	if rec == nil {
+		return &waProto.Message{Conversation: proto.String("")}
+	}
+	switch strings.ToLower(strings.TrimSpace(rec.MediaType)) {
+	case "image":
+		return &waProto.Message{
+			ImageMessage: &waProto.ImageMessage{
+				Caption: optionalProtoString(rec.Content),
+			},
+		}
+	case "video":
+		return &waProto.Message{
+			VideoMessage: &waProto.VideoMessage{
+				Caption: optionalProtoString(rec.Content),
+			},
+		}
+	case "audio":
+		return &waProto.Message{
+			AudioMessage: &waProto.AudioMessage{},
+		}
+	case "document":
+		return &waProto.Message{
+			DocumentMessage: &waProto.DocumentMessage{
+				Caption:  optionalProtoString(rec.Content),
+				FileName: optionalProtoString(rec.Filename),
+			},
+		}
+	default:
+		return &waProto.Message{
+			Conversation: proto.String(rec.Content),
+		}
+	}
+}
+
+func resolveQuotedParticipant(ctx context.Context, client *whatsmeow.Client, recipientJID types.JID, rec *QuotedMessageRecord) string {
+	isGroup := recipientJID.Server == types.GroupServer
+	var groupInfo *types.GroupInfo
+	if isGroup && client != nil && client.IsConnected() {
+		if info, err := client.GetGroupInfo(ctx, recipientJID); err == nil {
+			groupInfo = info
+		}
+	}
+
+	if rec.IsFromMe {
+		if client != nil && client.Store != nil {
+			if isGroup && groupInfo != nil && !client.Store.LID.IsEmpty() {
+				ownLID := client.Store.LID.ToNonAD()
+				if groupInfo.AddressingMode == types.AddressingModeLID {
+					return ownLID.String()
+				}
+				for _, p := range groupInfo.Participants {
+					if p.JID.ToNonAD() == ownLID {
+						return ownLID.String()
+					}
+				}
+			}
+			if client.Store.ID != nil {
+				return client.Store.ID.ToNonAD().String()
+			}
+		}
+		return ""
+	}
+
+	rawSender := strings.TrimSpace(rec.Sender)
+	if strings.Contains(rawSender, "@") {
+		if parsed, err := types.ParseJID(rawSender); err == nil && !parsed.IsEmpty() {
+			return parsed.ToNonAD().String()
+		}
+	}
+
+	if isGroup && rawSender != "" {
+		if groupInfo != nil {
+			for _, p := range groupInfo.Participants {
+				if p.JID.User == rawSender || p.LID.User == rawSender || p.PhoneNumber.User == rawSender {
+					if !p.JID.IsEmpty() {
+						return p.JID.ToNonAD().String()
+					}
+					if !p.LID.IsEmpty() {
+						return p.LID.ToNonAD().String()
+					}
+					if !p.PhoneNumber.IsEmpty() {
+						return p.PhoneNumber.ToNonAD().String()
+					}
+				}
+			}
+		}
+		if client != nil && client.Store != nil && client.Store.LIDs != nil {
+			lidCandidate := types.JID{User: rawSender, Server: types.HiddenUserServer}
+			if pn, err := client.Store.LIDs.GetPNForLID(ctx, lidCandidate); err == nil && !pn.IsEmpty() {
+				if groupInfo != nil && groupInfo.AddressingMode == types.AddressingModePN {
+					return pn.ToNonAD().String()
+				}
+				return lidCandidate.String()
+			}
+		}
+		if rawSender != "" {
+			return types.JID{User: rawSender, Server: types.DefaultUserServer}.String()
+		}
+	}
+
+	// Direct message fallback
+	if rawSender != "" && rawSender == recipientJID.User {
+		return recipientJID.ToNonAD().String()
+	}
+	if !recipientJID.IsEmpty() {
+		return recipientJID.ToNonAD().String()
+	}
+	if rawSender != "" {
+		return types.JID{User: rawSender, Server: types.DefaultUserServer}.String()
+	}
+	return ""
+}
+
+func buildReplyContextInfo(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, recipientJID types.JID, replyToID string) (*waE2E.ContextInfo, error) {
+	replyToID = strings.TrimSpace(replyToID)
+	if replyToID == "" {
+		return nil, nil
+	}
+
+	chatCandidates := []string{recipientJID.ToNonAD().String()}
+	if client != nil && client.Store != nil && client.Store.LIDs != nil {
+		switch recipientJID.Server {
+		case types.DefaultUserServer:
+			if lid, err := client.Store.LIDs.GetLIDForPN(ctx, recipientJID.ToNonAD()); err == nil && !lid.IsEmpty() {
+				chatCandidates = append(chatCandidates, lid.ToNonAD().String())
+			}
+		case types.HiddenUserServer:
+			if pn, err := client.Store.LIDs.GetPNForLID(ctx, recipientJID.ToNonAD()); err == nil && !pn.IsEmpty() {
+				chatCandidates = append(chatCandidates, pn.ToNonAD().String())
+			}
+		}
+	}
+
+	var rec *QuotedMessageRecord
+	var lastErr error
+	for _, candidate := range chatCandidates {
+		r, err := messageStore.GetMessageForQuote(candidate, replyToID)
+		if err == nil {
+			rec = r
+			break
+		}
+		lastErr = err
+	}
+	if rec == nil {
+		if lastErr == sql.ErrNoRows {
+			return nil, fmt.Errorf("quoted message %s not found in chat %s", replyToID, recipientJID.ToNonAD().String())
+		}
+		return nil, fmt.Errorf("failed to look up quoted message %s: %v", replyToID, lastErr)
+	}
+
+	participant := resolveQuotedParticipant(ctx, client, recipientJID, rec)
+	return &waE2E.ContextInfo{
+		StanzaID:      proto.String(rec.ID),
+		Participant:   optionalProtoString(participant),
+		QuotedMessage: buildQuotedMessageProto(rec),
+	}, nil
+}
+
+func normalizeMimeType(raw string) string {
+	mt := strings.TrimSpace(strings.ToLower(raw))
+	if idx := strings.Index(mt, ";"); idx >= 0 {
+		mt = strings.TrimSpace(mt[:idx])
+	}
+	switch mt {
+	case "image/jpg", "image/pjpeg":
+		return "image/jpeg"
+	case "image/x-png":
+		return "image/png"
+	case "video/x-msvideo":
+		return "video/avi"
+	default:
+		return mt
+	}
+}
+
+func decodeMediaBase64(input string) ([]byte, string, error) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return nil, "", fmt.Errorf("media_base64 is empty")
+	}
+
+	detectedMime := ""
+	b64Data := trimmed
+	if strings.HasPrefix(strings.ToLower(trimmed), "data:") {
+		commaIdx := strings.Index(trimmed, ",")
+		if commaIdx < 0 {
+			return nil, "", fmt.Errorf("invalid data URI in media_base64: missing comma separator")
+		}
+		header := trimmed[5:commaIdx]
+		b64Data = trimmed[commaIdx+1:]
+		parts := strings.Split(header, ";")
+		hasBase64 := false
+		for i, p := range parts {
+			token := strings.TrimSpace(strings.ToLower(p))
+			if i == 0 && strings.Contains(token, "/") {
+				detectedMime = normalizeMimeType(token)
+			}
+			if token == "base64" {
+				hasBase64 = true
+			}
+		}
+		if !hasBase64 {
+			return nil, "", fmt.Errorf("invalid data URI in media_base64: expected ;base64 encoding")
+		}
+	}
+
+	// Strip ASCII whitespace/newlines sometimes inserted by encoders.
+	b64Data = strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n':
+			return -1
+		default:
+			return r
+		}
+	}, b64Data)
+
+	if b64Data == "" {
+		return nil, "", fmt.Errorf("media_base64 payload is empty")
+	}
+
+	data, err := base64.StdEncoding.DecodeString(b64Data)
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(b64Data)
+		if err != nil {
+			return nil, "", fmt.Errorf("invalid base64 media payload: %v", err)
+		}
+	}
+	if len(data) == 0 {
+		return nil, "", fmt.Errorf("decoded media payload is empty")
+	}
+	if len(data) > maxDecodedMediaBytes {
+		return nil, "", fmt.Errorf("decoded media payload exceeds %d byte limit", maxDecodedMediaBytes)
+	}
+	return data, detectedMime, nil
+}
+
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+func newSafeMediaHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %s", host)
+			}
+			for _, ipAddr := range ips {
+				if isBlockedIP(ipAddr.IP) {
+					return nil, fmt.Errorf("media_url resolves to disallowed IP %s", ipAddr.IP.String())
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects fetching media_url")
+			}
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
+
+func fetchMediaURL(ctx context.Context, rawURL string) ([]byte, string, string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, "", "", fmt.Errorf("invalid media_url: %v", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return nil, "", "", fmt.Errorf("media_url must be a valid http or https URL")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("failed to build media_url request: %v", err)
+	}
+
+	resp, err := newSafeMediaHTTPClient().Do(req)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("error fetching media_url: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", fmt.Errorf("media_url returned HTTP %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDecodedMediaBytes+1))
+	if err != nil {
+		return nil, "", "", fmt.Errorf("error reading media_url body: %v", err)
+	}
+	if len(data) == 0 {
+		return nil, "", "", fmt.Errorf("media_url returned empty response")
+	}
+	if len(data) > maxDecodedMediaBytes {
+		return nil, "", "", fmt.Errorf("media_url exceeds %d byte limit", maxDecodedMediaBytes)
+	}
+
+	detectedMime := normalizeMimeType(resp.Header.Get("Content-Type"))
+	inferredName := ""
+	if base := filepath.Base(parsed.Path); base != "" && base != "." && base != "/" && base != "\\" {
+		inferredName = base
+	}
+	return data, detectedMime, inferredName, nil
+}
+
+func resolveMediaInput(ctx context.Context, req SendMessageRequest) (*resolvedMedia, error) {
+	sources := 0
+	if req.MediaPath != "" {
+		sources++
+	}
+	if req.MediaBase64 != "" {
+		sources++
+	}
+	if req.MediaURL != "" {
+		sources++
+	}
+	if sources == 0 {
+		return nil, nil
+	}
+	if sources > 1 {
+		return nil, fmt.Errorf("provide only one of media_path, media_base64, or media_url")
+	}
+
+	var data []byte
+	var detectedMime string
+	var inferredName string
+	var err error
+
+	switch {
+	case req.MediaPath != "":
+		info, statErr := os.Stat(req.MediaPath)
+		if statErr != nil {
+			return nil, fmt.Errorf("Error reading media file: %v", statErr)
+		}
+		if info.Size() > maxDecodedMediaBytes {
+			return nil, fmt.Errorf("media file exceeds %d byte limit", maxDecodedMediaBytes)
+		}
+		data, err = os.ReadFile(req.MediaPath)
+		if err != nil {
+			return nil, fmt.Errorf("Error reading media file: %v", err)
+		}
+		inferredName = filepath.Base(req.MediaPath)
+	case req.MediaBase64 != "":
+		data, detectedMime, err = decodeMediaBase64(req.MediaBase64)
+		if err != nil {
+			return nil, err
+		}
+	case req.MediaURL != "":
+		data, detectedMime, inferredName, err = fetchMediaURL(ctx, req.MediaURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	filename := strings.TrimSpace(req.Filename)
+	if filename == "" {
+		filename = inferredName
+	}
+	if filename != "" {
+		filename = path.Base(strings.ReplaceAll(filename, "\\", "/"))
+		if filename == "." || filename == "/" || filename == "\\" {
+			filename = ""
+		}
+	}
+
+	mimeType := normalizeMimeType(req.MimeType)
+	if mimeType == "" {
+		mimeType = detectedMime
+	}
+
+	return &resolvedMedia{
+		Data:     data,
+		Filename: filename,
+		MimeType: mimeType,
+	}, nil
+}
+
+func defaultExtensionForMime(mimeType string) string {
+	switch normalizeMimeType(mimeType) {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "audio/ogg":
+		return ".ogg"
+	case "video/mp4":
+		return ".mp4"
+	case "video/avi":
+		return ".avi"
+	case "video/quicktime":
+		return ".mov"
+	case "application/pdf":
+		return ".pdf"
+	default:
+		if exts, err := mime.ExtensionsByType(mimeType); err == nil && len(exts) > 0 {
+			return exts[0]
+		}
+		return ""
+	}
+}
+
+func classifyMedia(data []byte, filename string, explicitMime string) (whatsmeow.MediaType, string, string) {
+	mimeType := normalizeMimeType(explicitMime)
+	fileExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
+
+	if mimeType == "" && fileExt != "" {
+		switch fileExt {
+		case "jpg", "jpeg":
+			mimeType = "image/jpeg"
+		case "png":
+			mimeType = "image/png"
+		case "gif":
+			mimeType = "image/gif"
+		case "webp":
+			mimeType = "image/webp"
+		case "ogg", "opus":
+			mimeType = "audio/ogg"
+		case "mp4":
+			mimeType = "video/mp4"
+		case "avi":
+			mimeType = "video/avi"
+		case "mov":
+			mimeType = "video/quicktime"
+		case "pdf":
+			mimeType = "application/pdf"
+		case "txt":
+			mimeType = "text/plain"
+		case "csv":
+			mimeType = "text/csv"
+		case "json":
+			mimeType = "application/json"
+		case "zip":
+			mimeType = "application/zip"
+		case "doc":
+			mimeType = "application/msword"
+		case "docx":
+			mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+		case "xls":
+			mimeType = "application/vnd.ms-excel"
+		case "xlsx":
+			mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+		default:
+			mimeType = normalizeMimeType(mime.TypeByExtension("." + fileExt))
+		}
+	}
+
+	if (mimeType == "" || mimeType == "application/octet-stream") && len(data) > 0 {
+		// Check WebP RIFF header explicitly for compatibility across Go versions.
+		if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+			mimeType = "image/webp"
+		} else {
+			detected := normalizeMimeType(http.DetectContentType(data))
+			if detected != "" && detected != "application/octet-stream" {
+				mimeType = detected
+			} else if mimeType == "" {
+				mimeType = "application/octet-stream"
+			}
+		}
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	// Pick canonical WhatsApp media type (prefer explicit/detected MIME so images
+	// without extensions still send as native ImageMessage instead of DocumentMessage).
+	var mediaType whatsmeow.MediaType
+	outMime := mimeType
+	switch mimeType {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+		mediaType = whatsmeow.MediaImage
+	case "audio/ogg":
+		mediaType = whatsmeow.MediaAudio
+		outMime = "audio/ogg; codecs=opus"
+	case "video/mp4", "video/avi", "video/quicktime":
+		mediaType = whatsmeow.MediaVideo
+	default:
+		switch fileExt {
+		case "jpg", "jpeg":
+			mediaType = whatsmeow.MediaImage
+			outMime = "image/jpeg"
+		case "png":
+			mediaType = whatsmeow.MediaImage
+			outMime = "image/png"
+		case "gif":
+			mediaType = whatsmeow.MediaImage
+			outMime = "image/gif"
+		case "webp":
+			mediaType = whatsmeow.MediaImage
+			outMime = "image/webp"
+		case "ogg", "opus":
+			mediaType = whatsmeow.MediaAudio
+			outMime = "audio/ogg; codecs=opus"
+		case "mp4":
+			mediaType = whatsmeow.MediaVideo
+			outMime = "video/mp4"
+		case "avi":
+			mediaType = whatsmeow.MediaVideo
+			outMime = "video/avi"
+		case "mov":
+			mediaType = whatsmeow.MediaVideo
+			outMime = "video/quicktime"
+		default:
+			mediaType = whatsmeow.MediaDocument
+		}
+	}
+
+	outName := filename
+	if outName == "" {
+		ext := defaultExtensionForMime(outMime)
+		switch mediaType {
+		case whatsmeow.MediaImage:
+			outName = "image" + ext
+		case whatsmeow.MediaVideo:
+			outName = "video" + ext
+		case whatsmeow.MediaAudio:
+			outName = "audio.ogg"
+		default:
+			outName = "file" + ext
+		}
+	}
+
+	return mediaType, outMime, outName
 }
 
 // EditMessageRequest represents the request body for the edit message API
@@ -658,128 +1273,56 @@ func editWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, c
 	return true, fmt.Sprintf("Message %s edited in %s", messageID, recipientJID.String())
 }
 
-// Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+// Function to send a WhatsApp message (supports media_path, media_base64, media_url, caption, and reply_to)
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, req SendMessageRequest) (bool, string, string) {
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return false, "Not connected to WhatsApp", ""
 	}
 
-	// Create JID for recipient
-	var recipientJID types.JID
-	var err error
+	recipient := req.Recipient
+	recipientJID, err := parseRecipientJID(recipient)
+	if err != nil {
+		return false, fmt.Sprintf("Error parsing JID: %v", err), ""
+	}
 
-	// Check if recipient is a JID
-	isJID := strings.Contains(recipient, "@")
+	ctx := context.Background()
 
-	if isJID {
-		// Parse the JID string
-		recipientJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
-		}
-	} else {
-		// Create JID from phone number
-		recipientJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
+	// Build quoted reply ContextInfo if reply_to is set
+	contextInfo, err := buildReplyContextInfo(ctx, client, messageStore, recipientJID, req.ReplyTo)
+	if err != nil {
+		return false, fmt.Sprintf("Error resolving reply_to: %v", err), ""
+	}
+
+	effectiveText := req.Message
+	if req.Caption != "" {
+		effectiveText = req.Caption
+	}
+
+	media, err := resolveMediaInput(ctx, req)
+	if err != nil {
+		return false, err.Error(), ""
 	}
 
 	msg := &waProto.Message{}
 
 	// Check if we have media to send
-	if mediaPath != "" {
-		// Read media file
-		mediaData, err := os.ReadFile(mediaPath)
-		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
-		}
-
-		// Determine media type and mime type based on file extension
-		fileExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(mediaPath), "."))
-		var mediaType whatsmeow.MediaType
-		var mimeType string
-
-		// Handle different media types
-		switch fileExt {
-		// Image types
-		case "jpg", "jpeg":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/jpeg"
-		case "png":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/png"
-		case "gif":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/gif"
-		case "webp":
-			mediaType = whatsmeow.MediaImage
-			mimeType = "image/webp"
-
-		// Audio types
-		case "ogg":
-			mediaType = whatsmeow.MediaAudio
-			mimeType = "audio/ogg; codecs=opus"
-
-		// Video types
-		case "mp4":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/mp4"
-		case "avi":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/avi"
-		case "mov":
-			mediaType = whatsmeow.MediaVideo
-			mimeType = "video/quicktime"
-
-		// Document types (for any other file type)
-		default:
-			mediaType = whatsmeow.MediaDocument
-			switch fileExt {
-			case "pdf":
-				mimeType = "application/pdf"
-			case "txt":
-				mimeType = "text/plain"
-			case "csv":
-				mimeType = "text/csv"
-			case "json":
-				mimeType = "application/json"
-			case "zip":
-				mimeType = "application/zip"
-			case "doc":
-				mimeType = "application/msword"
-			case "docx":
-				mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-			case "xls":
-				mimeType = "application/vnd.ms-excel"
-			case "xlsx":
-				mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-			default:
-				if fileExt != "" {
-					mimeType = mime.TypeByExtension("." + fileExt)
-					if idx := strings.Index(mimeType, ";"); idx > 0 {
-						mimeType = strings.TrimSpace(mimeType[:idx])
-					}
-				}
-				if mimeType == "" {
-					mimeType = "application/octet-stream"
-				}
-			}
-		}
+	if media != nil {
+		mediaData := media.Data
+		mediaType, mimeType, baseName := classifyMedia(mediaData, media.Filename, media.MimeType)
 
 		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
+		resp, err := client.Upload(ctx, mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return false, fmt.Sprintf("Error uploading media: %v", err), ""
 		}
 
-		fmt.Println("Media uploaded", resp)
+		fmt.Printf("Media uploaded type=%s mime=%s name=%s bytes=%d\n", mediaType, mimeType, baseName, len(mediaData))
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
 		case whatsmeow.MediaImage:
-			msg.ImageMessage = &waProto.ImageMessage{
-				Caption:       proto.String(message),
+			imgMsg := &waProto.ImageMessage{
+				Caption:       optionalProtoString(effectiveText),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
 				DirectPath:    &resp.DirectPath,
@@ -787,7 +1330,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+				ContextInfo:   contextInfo,
 			}
+			if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(mediaData)); cfgErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+				imgMsg.Width = proto.Uint32(uint32(cfg.Width))
+				imgMsg.Height = proto.Uint32(uint32(cfg.Height))
+			}
+			msg.ImageMessage = imgMsg
 		case whatsmeow.MediaAudio:
 			// Handle ogg audio files
 			var seconds uint32 = 30 // Default fallback
@@ -800,7 +1349,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), ""
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -817,10 +1366,11 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				Seconds:       proto.Uint32(seconds),
 				PTT:           proto.Bool(true),
 				Waveform:      waveform,
+				ContextInfo:   contextInfo,
 			}
 		case whatsmeow.MediaVideo:
 			msg.VideoMessage = &waProto.VideoMessage{
-				Caption:       proto.String(message),
+				Caption:       optionalProtoString(effectiveText),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
 				DirectPath:    &resp.DirectPath,
@@ -828,13 +1378,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+				ContextInfo:   contextInfo,
 			}
 		case whatsmeow.MediaDocument:
-			baseName := filepath.Base(mediaPath)
 			msg.DocumentMessage = &waProto.DocumentMessage{
 				FileName:      proto.String(baseName),
 				Title:         proto.String(baseName),
-				Caption:       proto.String(message),
+				Caption:       optionalProtoString(effectiveText),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
 				DirectPath:    &resp.DirectPath,
@@ -842,20 +1392,30 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+				ContextInfo:   contextInfo,
 			}
 		}
+	} else if contextInfo != nil {
+		// Conversation cannot carry ContextInfo; use ExtendedTextMessage for quoted replies
+		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
+			Text:        proto.String(effectiveText),
+			ContextInfo: contextInfo,
+		}
 	} else {
-		msg.Conversation = proto.String(message)
+		msg.Conversation = proto.String(effectiveText)
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
-
+	sendResp, err := client.SendMessage(ctx, recipientJID, msg)
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	status := fmt.Sprintf("Message sent to %s", recipient)
+	if sendResp.ID != "" {
+		status = fmt.Sprintf("Message sent to %s (id: %s)", recipient, sendResp.ID)
+	}
+	return true, status, sendResp.ID
 }
 
 // Extract media info from a message
@@ -1533,28 +2093,55 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
+		// Enforce generous request size limit for base64-encoded media uploads
+		r.Body = http.MaxBytesReader(w, r.Body, maxSendRequestBodyBytes)
+
 		// Parse the request body
 		var req SendMessageRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(err.Error(), "http: request body too large") {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				json.NewEncoder(w).Encode(SendMessageResponse{
+					Success: false,
+					Message: fmt.Sprintf("Request body exceeds %d byte limit", maxSendRequestBodyBytes),
+				})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(SendMessageResponse{
+				Success: false,
+				Message: fmt.Sprintf("Invalid request format: %v", err),
+			})
 			return
 		}
 
 		// Validate request
 		if req.Recipient == "" {
-			http.Error(w, "Recipient is required", http.StatusBadRequest)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(SendMessageResponse{
+				Success: false,
+				Message: "Recipient is required",
+			})
 			return
 		}
 
-		if req.Message == "" && req.MediaPath == "" {
-			http.Error(w, "Message or media path is required", http.StatusBadRequest)
+		if req.Message == "" && req.Caption == "" && req.MediaPath == "" && req.MediaBase64 == "" && req.MediaURL == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(SendMessageResponse{
+				Success: false,
+				Message: "Message, caption, or media source (media_path, media_base64, media_url) is required",
+			})
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		fmt.Printf("Received request to send message recipient=%s has_path=%t has_b64=%t has_url=%t filename=%s mime=%s reply_to=%s\n",
+			req.Recipient, req.MediaPath != "", req.MediaBase64 != "", req.MediaURL != "", req.Filename, req.MimeType, req.ReplyTo)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message, messageID := sendWhatsAppMessage(client, messageStore, req)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -1566,8 +2153,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		// Send response
 		json.NewEncoder(w).Encode(SendMessageResponse{
-			Success: success,
-			Message: message,
+			Success:   success,
+			Message:   message,
+			MessageID: messageID,
 		})
 	})
 

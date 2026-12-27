@@ -192,7 +192,8 @@ def get_message_context(
 @mcp.tool(structured_output=False)
 def send_message(
     recipient: str,
-    message: str
+    message: str,
+    reply_to: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send a WhatsApp message to a person or group. For group chats use the JID.
 
@@ -200,6 +201,7 @@ def send_message(
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         message: The message text to send
+        reply_to: Optional WhatsApp message ID in this chat to quote/reply to
     
     Returns:
         A dictionary containing success status and a status message
@@ -212,45 +214,92 @@ def send_message(
         }
     
     # Call the whatsapp_send_message function with the unified recipient parameter
-    success, status_message = whatsapp_send_message(recipient, message)
+    success, status_message = whatsapp_send_message(recipient, message, reply_to=reply_to)
     return {
         "success": success,
         "message": status_message
     }
 
 @mcp.tool(structured_output=False)
-def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
+def send_file(
+    recipient: str,
+    media_path: Optional[str] = None,
+    media_base64: Optional[str] = None,
+    filename: Optional[str] = None,
+    mime_type: Optional[str] = None,
+    media_url: Optional[str] = None,
+    caption: Optional[str] = None,
+    reply_to: Optional[str] = None,
+) -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
+    Provide exactly one of `media_path` (file already on the bridge host), `media_base64` (recommended for remote clients), or `media_url`.
     
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the media file to send (image, video, document)
+        media_path: Optional absolute path to a media file already on the WhatsApp bridge host
+        media_base64: Optional raw base64 string or `data:<mime>;base64,...` URI (use this from remote clients)
+        filename: Optional filename preserving extension (e.g. "photo.jpg")
+        mime_type: Optional MIME type override (e.g. "image/jpeg", "image/png", "image/webp")
+        media_url: Optional public HTTP/HTTPS URL to fetch the media from
+        caption: Optional caption text to attach to the image, video, or document
+        reply_to: Optional WhatsApp message ID in this chat to quote/reply to
     
     Returns:
         A dictionary containing success status and a status message
     """
     
     # Call the whatsapp_send_file function
-    success, status_message = whatsapp_send_file(recipient, media_path)
+    success, status_message = whatsapp_send_file(
+        recipient,
+        media_path=media_path,
+        media_base64=media_base64,
+        filename=filename,
+        mime_type=mime_type,
+        media_url=media_url,
+        caption=caption,
+        reply_to=reply_to,
+    )
     return {
         "success": success,
         "message": status_message
     }
 
 @mcp.tool(structured_output=False)
-def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
-    """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
+def send_audio_message(
+    recipient: str,
+    media_path: Optional[str] = None,
+    media_base64: Optional[str] = None,
+    filename: Optional[str] = None,
+    mime_type: Optional[str] = None,
+    media_url: Optional[str] = None,
+    reply_to: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Send any audio file as a WhatsApp voice message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
+    Provide exactly one of `media_path`, `media_base64` (recommended for remote clients), or `media_url`.
     
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
+        media_path: Optional absolute path to an audio file on the bridge host (converted to Opus .ogg if needed)
+        media_base64: Optional raw base64 string or `data:<mime>;base64,...` URI (converted to Opus .ogg if needed)
+        filename: Optional filename preserving extension (e.g. "voice.mp3" or "voice.ogg")
+        mime_type: Optional MIME type override (e.g. "audio/ogg", "audio/mpeg")
+        media_url: Optional public HTTP/HTTPS URL to an Opus .ogg audio file
+        reply_to: Optional WhatsApp message ID in this chat to quote/reply to
     
     Returns:
         A dictionary containing success status and a status message
     """
-    success, status_message = whatsapp_audio_voice_message(recipient, media_path)
+    success, status_message = whatsapp_audio_voice_message(
+        recipient,
+        media_path=media_path,
+        media_base64=media_base64,
+        filename=filename,
+        mime_type=mime_type,
+        media_url=media_url,
+        reply_to=reply_to,
+    )
     return {
         "success": success,
         "message": status_message
