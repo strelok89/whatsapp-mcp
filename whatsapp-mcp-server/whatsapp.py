@@ -243,6 +243,8 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     content_prefix = ""
     if hasattr(message, 'media_type') and message.media_type:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
+    elif message.content and message.content.startswith("[Poll]:"):
+        content_prefix = f"[Message ID: {message.id} - Chat JID: {message.chat_jid}] "
     
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
@@ -1300,3 +1302,67 @@ def get_profile_picture(jid: str, preview: bool = False, download: bool = True) 
         return {"success": False, "message": f"Error parsing response: {response.text}"}
     except Exception as e:
         return {"success": False, "message": f"Unexpected error: {str(e)}"}
+
+
+def get_poll_results(
+    chat_jid: Optional[str] = None,
+    poll_message_id: Optional[str] = None,
+    query: Optional[str] = None,
+) -> dict:
+    """Query captured WhatsApp poll definitions, per-option counts, and individual decrypted votes."""
+    params: dict = {}
+    if chat_jid:
+        params["chat_jid"] = chat_jid
+    if poll_message_id:
+        params["poll_message_id"] = poll_message_id
+    if query:
+        params["query"] = query
+
+    try:
+        response = requests.get(
+            f"{WHATSAPP_API_BASE_URL}/poll-results",
+            params=params,
+            timeout=15,
+        )
+        if response.status_code != 200:
+            return {
+                "success": False,
+                "message": f"Error: HTTP {response.status_code} - {response.text}",
+                "poll_count": 0,
+                "polls": [],
+            }
+        data = response.json()
+        polls = data.get("polls") or []
+        if polls:
+            wa_conn = _open_whatsapp_db()
+            msg_conn = None
+            try:
+                if os.path.exists(MESSAGES_DB_PATH):
+                    msg_conn = sqlite3.connect(f"file:{MESSAGES_DB_PATH}?mode=ro", uri=True)
+                for poll in polls:
+                    for vote in poll.get("votes") or []:
+                        voter_jid = vote.get("voter_jid", "")
+                        voter_phone = vote.get("voter_phone", "")
+                        voter_name = vote.get("voter_name", "")
+                        if voter_jid and (not voter_name or voter_name == voter_phone or voter_jid.endswith("@lid")):
+                            res_name, res_phone, _ = _resolve_identity(
+                                voter_jid, wa_conn=wa_conn, msg_conn=msg_conn
+                            )
+                            if res_phone and (not voter_phone or voter_jid.endswith("@lid")):
+                                vote["voter_phone"] = res_phone
+                            if res_name and (not voter_name or voter_name == voter_phone or voter_name == voter_jid.split("@")[0]):
+                                vote["voter_name"] = res_name
+            except sqlite3.Error:
+                pass
+            finally:
+                if wa_conn is not None:
+                    wa_conn.close()
+                if msg_conn is not None:
+                    msg_conn.close()
+        return data
+    except requests.RequestException as e:
+        return {"success": False, "message": f"Request error: {str(e)}", "poll_count": 0, "polls": []}
+    except json.JSONDecodeError:
+        return {"success": False, "message": f"Error parsing response: {response.text}", "poll_count": 0, "polls": []}
+    except Exception as e:
+        return {"success": False, "message": f"Unexpected error: {str(e)}", "poll_count": 0, "polls": []}

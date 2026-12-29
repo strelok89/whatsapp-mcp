@@ -6,9 +6,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
@@ -16,6 +19,8 @@ import (
 	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
 	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/util/gcmutil"
+	"go.mau.fi/whatsmeow/util/hkdfutil"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -290,5 +295,301 @@ func TestBuildReplyContextInfo(t *testing.T) {
 	// Missing message returns error
 	if _, err := buildReplyContextInfo(context.Background(), nil, store, dmJID, "DOES_NOT_EXIST"); err == nil {
 		t.Fatalf("expected error for missing quoted message")
+	}
+}
+
+func newTestPollStore(t *testing.T) *MessageStore {
+	t.Helper()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	_, err = db.Exec(`
+		CREATE TABLE group_member_tags (
+			chat_jid TEXT,
+			user_jid TEXT,
+			member_tag TEXT,
+			updated_at INTEGER,
+			PRIMARY KEY (chat_jid, user_jid)
+		);
+		CREATE TABLE polls (
+			poll_message_id TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL,
+			creator_jid TEXT,
+			question TEXT,
+			options_json TEXT,
+			selectable_count INTEGER DEFAULT 0,
+			enc_key BLOB,
+			created_at TIMESTAMP
+		);
+		CREATE TABLE poll_votes (
+			poll_message_id TEXT NOT NULL,
+			chat_jid TEXT NOT NULL,
+			voter_jid TEXT NOT NULL,
+			selected_options_json TEXT,
+			updated_at TIMESTAMP,
+			PRIMARY KEY (poll_message_id, voter_jid)
+		);
+	`)
+	if err != nil {
+		t.Fatalf("create poll tables: %v", err)
+	}
+	return &MessageStore{db: db}
+}
+
+func TestExtractPollCreationVersions(t *testing.T) {
+	makePoll := func(q string) *waE2E.PollCreationMessage {
+		return &waE2E.PollCreationMessage{
+			Name: proto.String(q),
+			Options: []*waE2E.PollCreationMessage_Option{
+				{OptionName: proto.String("Yes")},
+				{OptionName: proto.String("No")},
+			},
+			SelectableOptionsCount: proto.Uint32(1),
+		}
+	}
+
+	cases := []struct {
+		name string
+		msg  *waE2E.Message
+		want string
+	}{
+		{"v1", &waE2E.Message{PollCreationMessage: makePoll("Q1")}, "Q1"},
+		{"v2", &waE2E.Message{PollCreationMessageV2: makePoll("Q2")}, "Q2"},
+		{"v3", &waE2E.Message{PollCreationMessageV3: makePoll("Q3")}, "Q3"},
+		{"v4", &waE2E.Message{PollCreationMessageV4: &waE2E.FutureProofMessage{Message: &waE2E.Message{PollCreationMessage: makePoll("Q4")}}}, "Q4"},
+		{"v5", &waE2E.Message{PollCreationMessageV5: makePoll("Q5")}, "Q5"},
+		{"v6", &waE2E.Message{PollCreationMessageV6: makePoll("Q6")}, "Q6"},
+	}
+
+	for _, tc := range cases {
+		p := extractPollCreation(tc.msg)
+		if p == nil || p.GetName() != tc.want {
+			t.Fatalf("%s: extractPollCreation = %v, want name %q", tc.name, p, tc.want)
+		}
+		if got := extractTextContent(tc.msg); got != "[Poll]: "+tc.want {
+			t.Fatalf("%s: extractTextContent = %q, want %q", tc.name, got, "[Poll]: "+tc.want)
+		}
+	}
+}
+
+func TestUpsertAndGetPollPreservesSecretAndOptions(t *testing.T) {
+	store := newTestPollStore(t)
+	created := time.Date(2026, 12, 29, 8, 25, 5, 0, time.UTC)
+	secret := bytes.Repeat([]byte{0x42}, 32)
+
+	err := store.UpsertPoll(PollRecord{
+		PollMessageID:   "POLL_1",
+		ChatJID:         "120363423453218068@g.us",
+		CreatorJID:      "972501112233@s.whatsapp.net",
+		Question:        "Откуда ты приехал в Израиль?",
+		Options:         []string{"Россия", "Украина", "Беларусь"},
+		SelectableCount: 1,
+		EncKey:          secret,
+		CreatedAt:       created,
+	})
+	if err != nil {
+		t.Fatalf("UpsertPoll: %v", err)
+	}
+
+	// Subsequent partial upsert with empty secret/options must not wipe existing values
+	err = store.UpsertPoll(PollRecord{
+		PollMessageID: "POLL_1",
+		ChatJID:       "120363423453218068@g.us",
+		Question:      "Откуда ты приехал в Израиль?",
+		CreatedAt:     created.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("UpsertPoll partial: %v", err)
+	}
+
+	got, err := store.GetPoll("POLL_1")
+	if err != nil {
+		t.Fatalf("GetPoll: %v", err)
+	}
+	if !bytes.Equal(got.EncKey, secret) {
+		t.Fatalf("EncKey mismatch: got %x want %x", got.EncKey, secret)
+	}
+	if len(got.Options) != 3 || got.Options[0] != "Россия" || got.Options[2] != "Беларусь" {
+		t.Fatalf("unexpected options: %+v", got.Options)
+	}
+	if got.SelectableCount != 1 {
+		t.Fatalf("got selectable_count %d, want 1", got.SelectableCount)
+	}
+	if !got.CreatedAt.Equal(created) {
+		t.Fatalf("expected original created_at %v, got %v", created, got.CreatedAt)
+	}
+}
+
+func TestMatchPollOptionHashesAndVoteOrdering(t *testing.T) {
+	options := []string{"Россия", "Украина", "Другое"}
+	hashes := whatsmeow.HashPollOptions([]string{"Украина", "Россия", "Украина"})
+	matched := matchPollOptionHashes(options, hashes)
+	if len(matched) != 2 || matched[0] != "Украина" || matched[1] != "Россия" {
+		t.Fatalf("unexpected matched options: %+v", matched)
+	}
+
+	emptyMatched := matchPollOptionHashes(options, nil)
+	if emptyMatched == nil || len(emptyMatched) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", emptyMatched)
+	}
+	rawJSON, _ := json.Marshal(emptyMatched)
+	if string(rawJSON) != "[]" {
+		t.Fatalf("expected JSON [], got %s", string(rawJSON))
+	}
+
+	store := newTestPollStore(t)
+	_ = store.UpsertPoll(PollRecord{
+		PollMessageID: "POLL_2",
+		ChatJID:       "120363423453218068@g.us",
+		Question:      "Откуда?",
+		Options:       options,
+		CreatedAt:     time.Date(2026, 12, 29, 8, 25, 0, 0, time.UTC),
+	})
+
+	t1 := time.Date(2026, 12, 29, 8, 30, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 29, 8, 35, 0, 0, time.UTC)
+	t0 := time.Date(2026, 12, 29, 8, 28, 0, 0, time.UTC)
+
+	// Initial vote at t1
+	updated, err := store.UpsertPollVote("POLL_2", "120363423453218068@g.us", "972500000001@s.whatsapp.net", []string{"Россия"}, t1)
+	if err != nil || !updated {
+		t.Fatalf("initial vote failed: updated=%v err=%v", updated, err)
+	}
+
+	// Out-of-order older vote at t0 must NOT overwrite t1
+	updated, err = store.UpsertPollVote("POLL_2", "120363423453218068@g.us", "972500000001@s.whatsapp.net", []string{"Другое"}, t0)
+	if err != nil || updated {
+		t.Fatalf("expected older vote to be ignored: updated=%v err=%v", updated, err)
+	}
+
+	// Newer vote at t2 updates selection
+	updated, err = store.UpsertPollVote("POLL_2", "120363423453218068@g.us", "972500000001@s.whatsapp.net", []string{"Украина"}, t2)
+	if err != nil || !updated {
+		t.Fatalf("newer vote failed: updated=%v err=%v", updated, err)
+	}
+
+	// Clear vote at t2+1m stores []
+	t3 := t2.Add(time.Minute)
+	updated, err = store.UpsertPollVote("POLL_2", "120363423453218068@g.us", "972500000001@s.whatsapp.net", []string{}, t3)
+	if err != nil || !updated {
+		t.Fatalf("clear vote failed: updated=%v err=%v", updated, err)
+	}
+
+	// Verify older vote at t2 does NOT restore selection after clear
+	updated, err = store.UpsertPollVote("POLL_2", "120363423453218068@g.us", "972500000001@s.whatsapp.net", []string{"Россия"}, t2)
+	if err != nil || updated {
+		t.Fatalf("expected stale vote after clear to be ignored: updated=%v err=%v", updated, err)
+	}
+
+	var storedJSON string
+	if err := store.db.QueryRow("SELECT selected_options_json FROM poll_votes WHERE poll_message_id = 'POLL_2' AND voter_jid = '972500000001@s.whatsapp.net'").Scan(&storedJSON); err != nil {
+		t.Fatalf("query stored vote: %v", err)
+	}
+	if storedJSON != "[]" {
+		t.Fatalf("expected cleared vote JSON '[]', got %q", storedJSON)
+	}
+
+	// Add a second active voter and verify buildPollResultsResponse counts & filters
+	_, _ = store.UpsertPollVote("POLL_2", "120363423453218068@g.us", "972500000002@s.whatsapp.net", []string{"Россия"}, t3)
+	resp, err := buildPollResultsResponse(context.Background(), nil, store, "120363423453218068@g.us", "", "откуда")
+	if err != nil {
+		t.Fatalf("buildPollResultsResponse: %v", err)
+	}
+	if !resp.Success || resp.PollCount != 1 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	pr := resp.Polls[0]
+	if pr.TotalVoters != 1 {
+		t.Fatalf("expected 1 active voter, got %d", pr.TotalVoters)
+	}
+	if pr.Counts["Россия"] != 1 || pr.Counts["Украина"] != 0 || pr.Counts["Другое"] != 0 {
+		t.Fatalf("unexpected counts: %+v", pr.Counts)
+	}
+	if len(pr.Votes) != 2 {
+		t.Fatalf("expected 2 vote rows (including cleared), got %d", len(pr.Votes))
+	}
+}
+
+func TestDecryptPollVoteWithSecretRoundTrip(t *testing.T) {
+	origID := "POLL_CRYPTO_1"
+	origSender, _ := types.ParseJID("972501111111@s.whatsapp.net")
+	modSender, _ := types.ParseJID("972502222222@s.whatsapp.net")
+	baseSecret := bytes.Repeat([]byte{0x7A}, 32)
+	options := []string{"Alpha", "Beta", "Gamma"}
+
+	voteProto := &waE2E.PollVoteMessage{
+		SelectedOptions: whatsmeow.HashPollOptions([]string{"Beta"}),
+	}
+	plaintext, err := proto.Marshal(voteProto)
+	if err != nil {
+		t.Fatalf("marshal vote: %v", err)
+	}
+
+	useCaseSecret := append([]byte(origID), origSender.String()...)
+	useCaseSecret = append(useCaseSecret, modSender.String()...)
+	useCaseSecret = append(useCaseSecret, whatsmeow.EncSecretPollVote...)
+	key := hkdfutil.SHA256(baseSecret, nil, useCaseSecret, 32)
+	iv := bytes.Repeat([]byte{0x11}, 12)
+	aad := []byte(fmt.Sprintf("%s\x00%s", origID, modSender.String()))
+	ciphertext, err := gcmutil.Encrypt(key, iv, plaintext, aad)
+	if err != nil {
+		t.Fatalf("encrypt vote: %v", err)
+	}
+
+	gotVote, err := decryptPollVoteWithSecret(origID, origSender, modSender, ciphertext, iv, baseSecret)
+	if err != nil {
+		t.Fatalf("decryptPollVoteWithSecret: %v", err)
+	}
+	matched := matchPollOptionHashes(options, gotVote.GetSelectedOptions())
+	if len(matched) != 1 || matched[0] != "Beta" {
+		t.Fatalf("expected [Beta], got %+v", matched)
+	}
+}
+
+func TestStoreHistoryPollUpdates(t *testing.T) {
+	store := newTestPollStore(t)
+	options := []string{"Option A", "Option B"}
+	poll := &PollRecord{
+		PollMessageID: "POLL_HIST_1",
+		ChatJID:       "120363423453218068@g.us",
+		Question:      "History poll",
+		Options:       options,
+		CreatedAt:     time.Date(2026, 12, 29, 8, 25, 0, 0, time.UTC),
+	}
+	if err := store.UpsertPoll(*poll); err != nil {
+		t.Fatalf("UpsertPoll: %v", err)
+	}
+
+	voter := "972503333333@s.whatsapp.net"
+	ts := time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC)
+	updates := []*waWeb.PollUpdate{
+		{
+			PollUpdateMessageKey: &waCommon.MessageKey{
+				RemoteJID:   proto.String(poll.ChatJID),
+				Participant: proto.String(voter),
+				FromMe:      proto.Bool(false),
+				ID:          proto.String("VOTE_1"),
+			},
+			Vote: &waE2E.PollVoteMessage{
+				SelectedOptions: whatsmeow.HashPollOptions([]string{"Option B"}),
+			},
+			SenderTimestampMS: proto.Int64(ts.UnixMilli()),
+		},
+	}
+
+	storeHistoryPollUpdates(context.Background(), nil, store, poll, poll.ChatJID, updates, ts, nil)
+
+	resp, err := buildPollResultsResponse(context.Background(), nil, store, poll.ChatJID, poll.PollMessageID, "")
+	if err != nil {
+		t.Fatalf("buildPollResultsResponse: %v", err)
+	}
+	if resp.PollCount != 1 || resp.Polls[0].Counts["Option B"] != 1 || resp.Polls[0].Counts["Option A"] != 0 {
+		t.Fatalf("unexpected history poll results: %+v", resp)
+	}
+	if len(resp.Polls[0].Votes) != 1 || resp.Polls[0].Votes[0].VoterJID != voter {
+		t.Fatalf("unexpected votes: %+v", resp.Polls[0].Votes)
 	}
 }

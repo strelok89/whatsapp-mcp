@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -38,9 +40,12 @@ import (
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
+	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"go.mau.fi/whatsmeow/util/gcmutil"
+	"go.mau.fi/whatsmeow/util/hkdfutil"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
@@ -250,6 +255,26 @@ func NewMessageStore() (*MessageStore, error) {
 			content TEXT,
 			edited_at TIMESTAMP,
 			UNIQUE(message_id, chat_jid, version)
+		);
+
+		CREATE TABLE IF NOT EXISTS polls (
+			poll_message_id TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL,
+			creator_jid TEXT,
+			question TEXT,
+			options_json TEXT,
+			selectable_count INTEGER DEFAULT 0,
+			enc_key BLOB,
+			created_at TIMESTAMP
+		);
+
+		CREATE TABLE IF NOT EXISTS poll_votes (
+			poll_message_id TEXT NOT NULL,
+			chat_jid TEXT NOT NULL,
+			voter_jid TEXT NOT NULL,
+			selected_options_json TEXT,
+			updated_at TIMESTAMP,
+			PRIMARY KEY (poll_message_id, voter_jid)
 		);
 	`)
 	if err != nil {
@@ -598,13 +623,901 @@ func extractTextContent(msg *waProto.Message) string {
 		return vid.GetCaption()
 	} else if doc := msg.GetDocumentMessage(); doc != nil && doc.GetCaption() != "" {
 		return doc.GetCaption()
-	} else if poll := msg.GetPollCreationMessage(); poll != nil && poll.GetName() != "" {
+	} else if poll := extractPollCreation(msg); poll != nil && poll.GetName() != "" {
 		return "[Poll]: " + poll.GetName()
-	} else if poll3 := msg.GetPollCreationMessageV3(); poll3 != nil && poll3.GetName() != "" {
-		return "[Poll]: " + poll3.GetName()
 	}
 
 	return ""
+}
+
+// PollRecord represents a stored WhatsApp poll definition.
+type PollRecord struct {
+	PollMessageID   string
+	ChatJID         string
+	CreatorJID      string
+	Question        string
+	Options         []string
+	SelectableCount int
+	EncKey          []byte
+	CreatedAt       time.Time
+}
+
+// PollVoteRecord represents a stored voter selection for a poll.
+type PollVoteRecord struct {
+	PollMessageID   string
+	ChatJID         string
+	VoterJID        string
+	SelectedOptions []string
+	UpdatedAt       time.Time
+}
+
+// PollVoteResult is the JSON view of a single voter's decrypted selection.
+type PollVoteResult struct {
+	VoterJID        string   `json:"voter_jid"`
+	VoterPhone      string   `json:"voter_phone"`
+	VoterName       string   `json:"voter_name"`
+	SelectedOptions []string `json:"selected_options"`
+	UpdatedAt       string   `json:"updated_at"`
+}
+
+// PollResult is the JSON view of a poll with aggregated counts and per-voter selections.
+type PollResult struct {
+	PollMessageID   string           `json:"poll_message_id"`
+	ChatJID         string           `json:"chat_jid"`
+	CreatorJID      string           `json:"creator_jid,omitempty"`
+	Question        string           `json:"question"`
+	Options         []string         `json:"options"`
+	SelectableCount int              `json:"selectable_count"`
+	CreatedAt       string           `json:"created_at,omitempty"`
+	TotalVoters     int              `json:"total_voters"`
+	Counts          map[string]int   `json:"counts"`
+	Votes           []PollVoteResult `json:"votes"`
+}
+
+// PollResultsResponse is the response envelope for /api/poll-results.
+type PollResultsResponse struct {
+	Success   bool         `json:"success"`
+	Message   string       `json:"message,omitempty"`
+	PollCount int          `json:"poll_count"`
+	Polls     []PollResult `json:"polls"`
+}
+
+// extractPollCreation returns the PollCreationMessage from any supported version (V1-V6).
+func extractPollCreation(msg *waProto.Message) *waE2E.PollCreationMessage {
+	msg = unwrapMessage(msg)
+	if msg == nil {
+		return nil
+	}
+	if p := msg.GetPollCreationMessage(); p != nil {
+		return p
+	}
+	if p := msg.GetPollCreationMessageV2(); p != nil {
+		return p
+	}
+	if p := msg.GetPollCreationMessageV3(); p != nil {
+		return p
+	}
+	if p4 := msg.GetPollCreationMessageV4(); p4 != nil && p4.GetMessage() != nil {
+		if inner := extractPollCreation(p4.GetMessage()); inner != nil {
+			return inner
+		}
+	}
+	if p := msg.GetPollCreationMessageV5(); p != nil {
+		return p
+	}
+	if p := msg.GetPollCreationMessageV6(); p != nil {
+		return p
+	}
+	return nil
+}
+
+func extractPollOptions(poll *waE2E.PollCreationMessage) []string {
+	if poll == nil {
+		return []string{}
+	}
+	options := make([]string, 0, len(poll.GetOptions()))
+	for _, opt := range poll.GetOptions() {
+		if opt == nil {
+			continue
+		}
+		options = append(options, opt.GetOptionName())
+	}
+	return options
+}
+
+func extractPollSecret(rawMsg, unwrappedMsg *waProto.Message, poll *waE2E.PollCreationMessage, webMsgSecret []byte) []byte {
+	for _, candidate := range [][]byte{
+		unwrappedMsg.GetMessageContextInfo().GetMessageSecret(),
+		rawMsg.GetMessageContextInfo().GetMessageSecret(),
+		poll.GetEncKey(),
+		webMsgSecret,
+	} {
+		if len(candidate) > 0 {
+			out := make([]byte, len(candidate))
+			copy(out, candidate)
+			return out
+		}
+	}
+	return nil
+}
+
+// matchPollOptionHashes maps SHA-256 option hashes from PollVoteMessage to option strings.
+// Returns a non-nil slice so empty votes serialize as JSON [].
+func matchPollOptionHashes(options []string, selectedHashes [][]byte) []string {
+	if len(selectedHashes) == 0 {
+		return []string{}
+	}
+	byHash := make(map[string]string, len(options))
+	for _, opt := range options {
+		sum := sha256.Sum256([]byte(opt))
+		byHash[hex.EncodeToString(sum[:])] = opt
+	}
+	matched := make([]string, 0, len(selectedHashes))
+	seen := make(map[string]bool, len(selectedHashes))
+	for _, h := range selectedHashes {
+		if len(h) == 0 {
+			continue
+		}
+		key := hex.EncodeToString(h)
+		opt, ok := byHash[key]
+		if !ok {
+			continue
+		}
+		if !seen[opt] {
+			seen[opt] = true
+			matched = append(matched, opt)
+		}
+	}
+	return matched
+}
+
+// parseSQLiteTimestamp parses timestamps stored by go-sqlite3 or RFC3339 strings.
+func parseSQLiteTimestamp(v any) (time.Time, bool) {
+	switch t := v.(type) {
+	case time.Time:
+		return t.UTC(), !t.IsZero()
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" {
+			return time.Time{}, false
+		}
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02 15:04:05.999999999-07:00",
+			"2006-01-02 15:04:05.999999999+00:00",
+			"2006-01-02 15:04:05-07:00",
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02 15:04:05",
+		} {
+			if parsed, err := time.Parse(layout, s); err == nil {
+				return parsed.UTC(), true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+// UpsertPoll inserts or updates poll metadata while preserving non-empty enc_key/options/creator.
+func (store *MessageStore) UpsertPoll(p PollRecord) error {
+	if store == nil || store.db == nil || p.PollMessageID == "" || p.ChatJID == "" {
+		return nil
+	}
+	options := p.Options
+	if options == nil {
+		options = []string{}
+	}
+	optionsBytes, err := json.Marshal(options)
+	if err != nil {
+		return fmt.Errorf("marshal poll options: %w", err)
+	}
+	optionsJSON := string(optionsBytes)
+	if len(options) == 0 {
+		optionsJSON = ""
+	}
+	var createdAt any
+	if !p.CreatedAt.IsZero() {
+		createdAt = p.CreatedAt.UTC()
+	}
+	_, err = store.db.Exec(
+		`INSERT INTO polls (poll_message_id, chat_jid, creator_jid, question, options_json, selectable_count, enc_key, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(poll_message_id) DO UPDATE SET
+			chat_jid = COALESCE(NULLIF(excluded.chat_jid, ''), polls.chat_jid),
+			creator_jid = COALESCE(NULLIF(excluded.creator_jid, ''), polls.creator_jid),
+			question = COALESCE(NULLIF(excluded.question, ''), polls.question),
+			options_json = CASE
+				WHEN excluded.options_json != '' AND excluded.options_json != '[]' THEN excluded.options_json
+				ELSE polls.options_json
+			END,
+			selectable_count = CASE
+				WHEN excluded.selectable_count > 0 THEN excluded.selectable_count
+				ELSE polls.selectable_count
+			END,
+			enc_key = CASE
+				WHEN excluded.enc_key IS NOT NULL AND length(excluded.enc_key) > 0 THEN excluded.enc_key
+				ELSE polls.enc_key
+			END,
+			created_at = COALESCE(polls.created_at, excluded.created_at)`,
+		p.PollMessageID,
+		p.ChatJID,
+		p.CreatorJID,
+		p.Question,
+		optionsJSON,
+		p.SelectableCount,
+		p.EncKey,
+		createdAt,
+	)
+	return err
+}
+
+// GetPoll fetches a stored poll record by message ID.
+func (store *MessageStore) GetPoll(pollMessageID string) (*PollRecord, error) {
+	if store == nil || store.db == nil {
+		return nil, fmt.Errorf("message store unavailable")
+	}
+	var rec PollRecord
+	var optionsJSON sql.NullString
+	var creatorJID sql.NullString
+	var question sql.NullString
+	var createdAtRaw any
+	err := store.db.QueryRow(
+		`SELECT poll_message_id, chat_jid, creator_jid, question, options_json, COALESCE(selectable_count, 0), enc_key, created_at
+		 FROM polls WHERE poll_message_id = ?`,
+		pollMessageID,
+	).Scan(&rec.PollMessageID, &rec.ChatJID, &creatorJID, &question, &optionsJSON, &rec.SelectableCount, &rec.EncKey, &createdAtRaw)
+	if err != nil {
+		return nil, err
+	}
+	rec.CreatorJID = creatorJID.String
+	rec.Question = question.String
+	rec.Options = []string{}
+	if optionsJSON.Valid && strings.TrimSpace(optionsJSON.String) != "" {
+		_ = json.Unmarshal([]byte(optionsJSON.String), &rec.Options)
+		if rec.Options == nil {
+			rec.Options = []string{}
+		}
+	}
+	if ts, ok := parseSQLiteTimestamp(createdAtRaw); ok {
+		rec.CreatedAt = ts
+	}
+	return &rec, nil
+}
+
+// UpsertPollVote saves a voter's selection only if updatedAt is not older than the stored vote.
+// Returns (true, nil) when inserted/updated and (false, nil) when ignored as stale.
+func (store *MessageStore) UpsertPollVote(pollMessageID, chatJID, voterJID string, selectedOptions []string, updatedAt time.Time) (bool, error) {
+	if store == nil || store.db == nil || pollMessageID == "" || chatJID == "" || voterJID == "" {
+		return false, nil
+	}
+	if selectedOptions == nil {
+		selectedOptions = []string{}
+	}
+	selectedBytes, err := json.Marshal(selectedOptions)
+	if err != nil {
+		return false, fmt.Errorf("marshal selected options: %w", err)
+	}
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+
+	tx, err := store.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var existingRaw any
+	scanErr := tx.QueryRow(
+		`SELECT updated_at FROM poll_votes WHERE poll_message_id = ? AND voter_jid = ?`,
+		pollMessageID, voterJID,
+	).Scan(&existingRaw)
+	if scanErr == nil {
+		if existingTS, ok := parseSQLiteTimestamp(existingRaw); ok && updatedAt.Before(existingTS) {
+			_ = tx.Rollback()
+			return false, nil
+		}
+	} else if scanErr != sql.ErrNoRows {
+		err = scanErr
+		return false, err
+	}
+
+	_, err = tx.Exec(
+		`INSERT INTO poll_votes (poll_message_id, chat_jid, voter_jid, selected_options_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(poll_message_id, voter_jid) DO UPDATE SET
+			chat_jid = excluded.chat_jid,
+			selected_options_json = excluded.selected_options_json,
+			updated_at = excluded.updated_at`,
+		pollMessageID, chatJID, voterJID, string(selectedBytes), updatedAt,
+	)
+	if err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// QueryPolls retrieves stored polls matching optional filters along with their votes.
+func (store *MessageStore) QueryPolls(chatJID, pollMessageID, query string) ([]PollRecord, map[string][]PollVoteRecord, error) {
+	if store == nil || store.db == nil {
+		return nil, nil, fmt.Errorf("message store unavailable")
+	}
+	sqlParts := []string{
+		"SELECT poll_message_id, chat_jid, creator_jid, question, options_json, COALESCE(selectable_count, 0), enc_key, created_at FROM polls",
+	}
+	var where []string
+	var args []any
+	if chatJID != "" {
+		where = append(where, "chat_jid = ?")
+		args = append(args, chatJID)
+	}
+	if pollMessageID != "" {
+		where = append(where, "poll_message_id = ?")
+		args = append(args, pollMessageID)
+	}
+	if len(where) > 0 {
+		sqlParts = append(sqlParts, "WHERE "+strings.Join(where, " AND "))
+	}
+	sqlParts = append(sqlParts, "ORDER BY created_at DESC, poll_message_id DESC")
+
+	rows, err := store.db.Query(strings.Join(sqlParts, " "), args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	queryLower := strings.ToLower(strings.TrimSpace(query))
+	polls := make([]PollRecord, 0)
+	for rows.Next() {
+		var rec PollRecord
+		var creatorJID, question, optionsJSON sql.NullString
+		var createdAtRaw any
+		if err := rows.Scan(&rec.PollMessageID, &rec.ChatJID, &creatorJID, &question, &optionsJSON, &rec.SelectableCount, &rec.EncKey, &createdAtRaw); err != nil {
+			return nil, nil, err
+		}
+		rec.CreatorJID = creatorJID.String
+		rec.Question = question.String
+		if queryLower != "" && !strings.Contains(strings.ToLower(rec.Question), queryLower) {
+			continue
+		}
+		rec.Options = []string{}
+		if optionsJSON.Valid && strings.TrimSpace(optionsJSON.String) != "" {
+			_ = json.Unmarshal([]byte(optionsJSON.String), &rec.Options)
+			if rec.Options == nil {
+				rec.Options = []string{}
+			}
+		}
+		if ts, ok := parseSQLiteTimestamp(createdAtRaw); ok {
+			rec.CreatedAt = ts
+		}
+		polls = append(polls, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	votesByPoll := make(map[string][]PollVoteRecord, len(polls))
+	for _, p := range polls {
+		vrows, err := store.db.Query(
+			`SELECT poll_message_id, chat_jid, voter_jid, selected_options_json, updated_at
+			 FROM poll_votes WHERE poll_message_id = ?
+			 ORDER BY updated_at DESC, voter_jid ASC`,
+			p.PollMessageID,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		votes := make([]PollVoteRecord, 0)
+		for vrows.Next() {
+			var v PollVoteRecord
+			var selectedJSON sql.NullString
+			var updatedAtRaw any
+			if err := vrows.Scan(&v.PollMessageID, &v.ChatJID, &v.VoterJID, &selectedJSON, &updatedAtRaw); err != nil {
+				vrows.Close()
+				return nil, nil, err
+			}
+			v.SelectedOptions = []string{}
+			if selectedJSON.Valid && strings.TrimSpace(selectedJSON.String) != "" {
+				_ = json.Unmarshal([]byte(selectedJSON.String), &v.SelectedOptions)
+				if v.SelectedOptions == nil {
+					v.SelectedOptions = []string{}
+				}
+			}
+			if ts, ok := parseSQLiteTimestamp(updatedAtRaw); ok {
+				v.UpdatedAt = ts
+			}
+			votes = append(votes, v)
+		}
+		if err := vrows.Err(); err != nil {
+			vrows.Close()
+			return nil, nil, err
+		}
+		vrows.Close()
+		votesByPoll[p.PollMessageID] = votes
+	}
+
+	return polls, votesByPoll, nil
+}
+
+func resolveCanonicalVoterJID(ctx context.Context, client *whatsmeow.Client, raw types.JID) string {
+	if raw.IsEmpty() {
+		return ""
+	}
+	jid := raw.ToNonAD()
+	if jid.Server == types.HiddenUserServer && client != nil && client.Store != nil && client.Store.LIDs != nil {
+		if pn, err := client.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
+			return pn.ToNonAD().String()
+		}
+	}
+	return jid.String()
+}
+
+func decryptPollVoteWithSecret(origMsgID string, origSender, modSender types.JID, encPayload, encIV, baseEncKey []byte) (*waE2E.PollVoteMessage, error) {
+	if len(baseEncKey) == 0 {
+		return nil, fmt.Errorf("missing poll enc_key")
+	}
+	origSenderStr := origSender.ToNonAD().String()
+	modSenderStr := modSender.ToNonAD().String()
+
+	useCaseSecret := make([]byte, 0, len(origMsgID)+len(origSenderStr)+len(modSenderStr)+len(whatsmeow.EncSecretPollVote))
+	useCaseSecret = append(useCaseSecret, origMsgID...)
+	useCaseSecret = append(useCaseSecret, origSenderStr...)
+	useCaseSecret = append(useCaseSecret, modSenderStr...)
+	useCaseSecret = append(useCaseSecret, whatsmeow.EncSecretPollVote...)
+
+	secretKey := hkdfutil.SHA256(baseEncKey, nil, useCaseSecret, 32)
+	additionalData := fmt.Appendf(nil, "%s\x00%s", origMsgID, modSenderStr)
+	plaintext, err := gcmutil.Decrypt(secretKey, encIV, encPayload, additionalData)
+	if err != nil {
+		return nil, err
+	}
+	var vote waE2E.PollVoteMessage
+	if err := proto.Unmarshal(plaintext, &vote); err != nil {
+		return nil, fmt.Errorf("unmarshal decrypted poll vote: %w", err)
+	}
+	return &vote, nil
+}
+
+func decryptPollVoteForUpdate(ctx context.Context, client *whatsmeow.Client, evt *events.Message, pollUpdate *waE2E.PollUpdateMessage, poll *PollRecord) (*waE2E.PollVoteMessage, error) {
+	if client != nil && client.Store != nil && client.Store.MsgSecrets != nil && evt != nil {
+		if evt.Message != nil && evt.Message.GetPollUpdateMessage() != nil {
+			if vote, err := client.DecryptPollVote(ctx, evt); err == nil {
+				return vote, nil
+			}
+		} else {
+			wrapped := &events.Message{
+				Info:    evt.Info,
+				Message: &waE2E.Message{PollUpdateMessage: pollUpdate},
+			}
+			if vote, err := client.DecryptPollVote(ctx, wrapped); err == nil {
+				return vote, nil
+			}
+		}
+	}
+
+	if poll == nil || len(poll.EncKey) == 0 {
+		return nil, fmt.Errorf("no message secret available for poll %s", pollUpdate.GetPollCreationMessageKey().GetID())
+	}
+	voteEnc := pollUpdate.GetVote()
+	if voteEnc == nil || len(voteEnc.GetEncPayload()) == 0 || len(voteEnc.GetEncIV()) == 0 {
+		return nil, fmt.Errorf("poll update missing encrypted vote payload")
+	}
+
+	origKey := pollUpdate.GetPollCreationMessageKey()
+	origID := origKey.GetID()
+	var origCandidates []types.JID
+	addCandidate := func(j types.JID) {
+		if j.IsEmpty() {
+			return
+		}
+		j = j.ToNonAD()
+		for _, existing := range origCandidates {
+			if existing == j {
+				return
+			}
+		}
+		origCandidates = append(origCandidates, j)
+	}
+	if origKey.GetFromMe() {
+		if evt != nil {
+			addCandidate(evt.Info.Sender)
+		}
+		if client != nil && client.Store != nil {
+			if !client.Store.LID.IsEmpty() {
+				addCandidate(client.Store.LID)
+			}
+			if client.Store.ID != nil {
+				addCandidate(*client.Store.ID)
+			}
+		}
+	}
+	if p := origKey.GetParticipant(); p != "" {
+		if j, err := types.ParseJID(p); err == nil {
+			addCandidate(j)
+		}
+	}
+	if r := origKey.GetRemoteJID(); r != "" && (evt == nil || (evt.Info.Chat.Server != types.GroupServer)) {
+		if j, err := types.ParseJID(r); err == nil {
+			addCandidate(j)
+		}
+	}
+	if poll.CreatorJID != "" {
+		if j, err := types.ParseJID(poll.CreatorJID); err == nil {
+			addCandidate(j)
+		} else {
+			addCandidate(types.JID{User: poll.CreatorJID, Server: types.DefaultUserServer})
+			addCandidate(types.JID{User: poll.CreatorJID, Server: types.HiddenUserServer})
+		}
+	}
+	if client != nil && client.Store != nil && client.Store.LIDs != nil {
+		snapshot := append([]types.JID(nil), origCandidates...)
+		for _, c := range snapshot {
+			if c.Server == types.HiddenUserServer {
+				if pn, err := client.Store.LIDs.GetPNForLID(ctx, c); err == nil && !pn.IsEmpty() {
+					addCandidate(pn)
+				}
+			} else if c.Server == types.DefaultUserServer {
+				if lid, err := client.Store.LIDs.GetLIDForPN(ctx, c); err == nil && !lid.IsEmpty() {
+					addCandidate(lid)
+				}
+			}
+		}
+	}
+
+	var modCandidates []types.JID
+	if evt != nil && !evt.Info.Sender.IsEmpty() {
+		modCandidates = append(modCandidates, evt.Info.Sender.ToNonAD())
+	}
+	if client != nil && client.Store != nil && client.Store.LIDs != nil && len(modCandidates) > 0 {
+		m := modCandidates[0]
+		if m.Server == types.HiddenUserServer {
+			if pn, err := client.Store.LIDs.GetPNForLID(ctx, m); err == nil && !pn.IsEmpty() {
+				modCandidates = append(modCandidates, pn.ToNonAD())
+			}
+		} else if m.Server == types.DefaultUserServer {
+			if lid, err := client.Store.LIDs.GetLIDForPN(ctx, m); err == nil && !lid.IsEmpty() {
+				modCandidates = append(modCandidates, lid.ToNonAD())
+			}
+		}
+	}
+
+	var lastErr error
+	for _, origSender := range origCandidates {
+		for _, modSender := range modCandidates {
+			vote, err := decryptPollVoteWithSecret(origID, origSender, modSender, voteEnc.GetEncPayload(), voteEnc.GetEncIV(), poll.EncKey)
+			if err == nil {
+				return vote, nil
+			}
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no candidate sender JIDs to decrypt poll %s", origID)
+	}
+	return nil, lastErr
+}
+
+func storePollFromMessage(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, pollID, chatJID string, creatorJID types.JID, rawMsg *waProto.Message, webMsgSecret []byte, createdAt time.Time, logger waLog.Logger) *PollRecord {
+	unwrapped := unwrapMessage(rawMsg)
+	poll := extractPollCreation(rawMsg)
+	if poll == nil || pollID == "" || chatJID == "" {
+		return nil
+	}
+	options := extractPollOptions(poll)
+	encKey := extractPollSecret(rawMsg, unwrapped, poll, webMsgSecret)
+	creatorStr := resolveCanonicalVoterJID(ctx, client, creatorJID)
+	if creatorStr == "" && !creatorJID.IsEmpty() {
+		creatorStr = creatorJID.ToNonAD().String()
+	}
+	rec := PollRecord{
+		PollMessageID:   pollID,
+		ChatJID:         chatJID,
+		CreatorJID:      creatorStr,
+		Question:        poll.GetName(),
+		Options:         options,
+		SelectableCount: int(poll.GetSelectableOptionsCount()),
+		EncKey:          encKey,
+		CreatedAt:       createdAt,
+	}
+	if err := messageStore.UpsertPoll(rec); err != nil {
+		if logger != nil {
+			logger.Warnf("Failed to store poll %s in %s: %v", pollID, chatJID, err)
+		}
+		return &rec
+	}
+	if len(encKey) > 0 && client != nil && client.Store != nil && client.Store.MsgSecrets != nil && !creatorJID.IsEmpty() {
+		if chatParsed, err := types.ParseJID(chatJID); err == nil {
+			_ = client.Store.MsgSecrets.PutMessageSecret(ctx, chatParsed, creatorJID.ToNonAD(), pollID, encKey)
+		}
+	}
+	if logger != nil {
+		logger.Infof("Stored poll %s in %s (%d options, has_secret=%t)", pollID, chatJID, len(options), len(encKey) > 0)
+	}
+	return &rec
+}
+
+func handlePollUpdateEvent(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, evt *events.Message, pollUpdate *waE2E.PollUpdateMessage, logger waLog.Logger) {
+	if evt == nil || pollUpdate == nil || pollUpdate.GetPollCreationMessageKey() == nil {
+		return
+	}
+	pollID := pollUpdate.GetPollCreationMessageKey().GetID()
+	if pollID == "" {
+		return
+	}
+	chatJID := evt.Info.Chat.String()
+	poll, err := messageStore.GetPoll(pollID)
+	if err != nil {
+		if logger != nil {
+			logger.Warnf("Poll metadata not found for vote on %s in %s: %v", pollID, chatJID, err)
+		}
+		return
+	}
+	if poll.ChatJID != "" {
+		chatJID = poll.ChatJID
+	}
+
+	vote, err := decryptPollVoteForUpdate(ctx, client, evt, pollUpdate, poll)
+	if err != nil {
+		if logger != nil {
+			logger.Warnf("Failed to decrypt poll vote for %s in %s: %v", pollID, chatJID, err)
+		}
+		return
+	}
+
+	selected := matchPollOptionHashes(poll.Options, vote.GetSelectedOptions())
+	voterJID := resolveCanonicalVoterJID(ctx, client, evt.Info.Sender)
+	if voterJID == "" {
+		return
+	}
+	voteTime := evt.Info.Timestamp.UTC()
+	if ms := pollUpdate.GetSenderTimestampMS(); ms > 0 {
+		voteTime = time.UnixMilli(ms).UTC()
+	}
+
+	updated, err := messageStore.UpsertPollVote(pollID, chatJID, voterJID, selected, voteTime)
+	if err != nil {
+		if logger != nil {
+			logger.Warnf("Failed to store poll vote for %s by %s: %v", pollID, voterJID, err)
+		}
+		return
+	}
+	if logger != nil && updated {
+		logger.Infof("Stored poll vote for %s in %s by %s: %v", pollID, chatJID, voterJID, selected)
+	}
+}
+
+func storeHistoryPollUpdates(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, poll *PollRecord, chatJID string, updates []*waWeb.PollUpdate, fallbackTS time.Time, logger waLog.Logger) {
+	if poll == nil || len(updates) == 0 {
+		return
+	}
+	for _, pu := range updates {
+		if pu == nil || pu.GetVote() == nil {
+			continue
+		}
+		key := pu.GetPollUpdateMessageKey()
+		var voterJID types.JID
+		if key != nil && key.GetFromMe() {
+			if client != nil && client.Store != nil && client.Store.ID != nil {
+				voterJID = client.Store.ID.ToNonAD()
+			}
+		} else if key != nil && key.GetParticipant() != "" {
+			voterJID, _ = types.ParseJID(key.GetParticipant())
+		} else if key != nil && key.GetRemoteJID() != "" && !strings.HasSuffix(key.GetRemoteJID(), "@g.us") {
+			voterJID, _ = types.ParseJID(key.GetRemoteJID())
+		} else if !strings.HasSuffix(chatJID, "@g.us") {
+			voterJID, _ = types.ParseJID(chatJID)
+		}
+		canonicalVoter := resolveCanonicalVoterJID(ctx, client, voterJID)
+		if canonicalVoter == "" {
+			continue
+		}
+		voteTime := fallbackTS.UTC()
+		if ms := pu.GetSenderTimestampMS(); ms > 0 {
+			voteTime = time.UnixMilli(ms).UTC()
+		} else if ms := pu.GetServerTimestampMS(); ms > 0 {
+			voteTime = time.UnixMilli(ms).UTC()
+		}
+		selected := matchPollOptionHashes(poll.Options, pu.GetVote().GetSelectedOptions())
+		if _, err := messageStore.UpsertPollVote(poll.PollMessageID, chatJID, canonicalVoter, selected, voteTime); err != nil && logger != nil {
+			logger.Warnf("Failed to store history poll vote for %s by %s: %v", poll.PollMessageID, canonicalVoter, err)
+		}
+	}
+}
+
+func resolveVoterDisplay(ctx context.Context, client *whatsmeow.Client, voterJID string, groupNames map[string]string, memberTags map[string]string) (phone string, name string) {
+	parsed, err := types.ParseJID(voterJID)
+	if err != nil {
+		return voterJID, voterJID
+	}
+	pnJID := parsed
+	lidJID := types.EmptyJID
+	if parsed.Server == types.HiddenUserServer {
+		lidJID = parsed
+		pnJID = types.EmptyJID
+		if client != nil && client.Store != nil && client.Store.LIDs != nil {
+			if resolved, err := client.Store.LIDs.GetPNForLID(ctx, parsed); err == nil && !resolved.IsEmpty() {
+				pnJID = resolved.ToNonAD()
+			}
+		}
+	}
+	if !pnJID.IsEmpty() {
+		phone = pnJID.User
+	} else {
+		phone = parsed.User
+	}
+
+	if client != nil && client.Store != nil && client.Store.Contacts != nil {
+		candidates := make([]types.JID, 0, 3)
+		if !pnJID.IsEmpty() {
+			candidates = append(candidates, pnJID)
+		}
+		candidates = append(candidates, parsed)
+		if !lidJID.IsEmpty() && lidJID != parsed {
+			candidates = append(candidates, lidJID)
+		}
+		for _, c := range candidates {
+			contact, err := client.Store.Contacts.GetContact(ctx, c)
+			if err != nil {
+				continue
+			}
+			if contact.FullName != "" {
+				name = contact.FullName
+				break
+			}
+			if contact.FirstName != "" {
+				name = contact.FirstName
+				break
+			}
+			if contact.PushName != "" {
+				name = contact.PushName
+				break
+			}
+			if contact.BusinessName != "" {
+				name = contact.BusinessName
+				break
+			}
+		}
+	}
+	if name == "" && groupNames != nil {
+		for _, k := range []string{pnJID.String(), parsed.String(), lidJID.String(), phone, parsed.User, lidJID.User} {
+			if k != "" {
+				if n, ok := groupNames[k]; ok && n != "" {
+					name = n
+					break
+				}
+			}
+		}
+	}
+	if name == "" && memberTags != nil {
+		for _, k := range []string{pnJID.String(), parsed.String(), lidJID.String(), phone, parsed.User, lidJID.User} {
+			if k != "" {
+				if t, ok := memberTags[k]; ok && t != "" {
+					name = t
+					break
+				}
+			}
+		}
+	}
+	if name == "" {
+		name = phone
+	}
+	return phone, name
+}
+
+func buildPollResultsResponse(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, chatJID, pollMessageID, query string) (PollResultsResponse, error) {
+	polls, votesByPoll, err := messageStore.QueryPolls(chatJID, pollMessageID, query)
+	if err != nil {
+		return PollResultsResponse{Success: false, Message: err.Error(), Polls: []PollResult{}}, err
+	}
+
+	groupNameCache := make(map[string]map[string]string)
+	memberTagCache := make(map[string]map[string]string)
+	loadGroupMaps := func(gJID string) (map[string]string, map[string]string) {
+		if !strings.HasSuffix(gJID, "@g.us") {
+			return nil, nil
+		}
+		if _, ok := groupNameCache[gJID]; !ok {
+			names := make(map[string]string)
+			if client != nil && client.IsConnected() {
+				if parsed, err := types.ParseJID(gJID); err == nil {
+					if info, err := client.GetGroupInfo(ctx, parsed); err == nil && info != nil {
+						for _, p := range info.Participants {
+							if p.DisplayName == "" {
+								continue
+							}
+							if !p.JID.IsEmpty() {
+								names[p.JID.ToNonAD().String()] = p.DisplayName
+								names[p.JID.User] = p.DisplayName
+							}
+							if !p.LID.IsEmpty() {
+								names[p.LID.ToNonAD().String()] = p.DisplayName
+								names[p.LID.User] = p.DisplayName
+							}
+							if !p.PhoneNumber.IsEmpty() {
+								names[p.PhoneNumber.ToNonAD().String()] = p.DisplayName
+								names[p.PhoneNumber.User] = p.DisplayName
+							}
+						}
+					}
+				}
+			}
+			groupNameCache[gJID] = names
+			tags, _ := messageStore.GetGroupMemberTags(gJID)
+			memberTagCache[gJID] = tags
+		}
+		return groupNameCache[gJID], memberTagCache[gJID]
+	}
+
+	results := make([]PollResult, 0, len(polls))
+	for _, p := range polls {
+		counts := make(map[string]int, len(p.Options))
+		for _, opt := range p.Options {
+			counts[opt] = 0
+		}
+		groupNames, memberTags := loadGroupMaps(p.ChatJID)
+		rawVotes := votesByPoll[p.PollMessageID]
+		voteResults := make([]PollVoteResult, 0, len(rawVotes))
+		totalVoters := 0
+		for _, v := range rawVotes {
+			selected := v.SelectedOptions
+			if selected == nil {
+				selected = []string{}
+			}
+			if len(selected) > 0 {
+				totalVoters++
+			}
+			for _, opt := range selected {
+				counts[opt]++
+			}
+			phone, name := resolveVoterDisplay(ctx, client, v.VoterJID, groupNames, memberTags)
+			updatedAt := ""
+			if !v.UpdatedAt.IsZero() {
+				updatedAt = v.UpdatedAt.UTC().Format(time.RFC3339)
+			}
+			voteResults = append(voteResults, PollVoteResult{
+				VoterJID:        v.VoterJID,
+				VoterPhone:      phone,
+				VoterName:       name,
+				SelectedOptions: selected,
+				UpdatedAt:       updatedAt,
+			})
+		}
+		createdAt := ""
+		if !p.CreatedAt.IsZero() {
+			createdAt = p.CreatedAt.UTC().Format(time.RFC3339)
+		}
+		opts := p.Options
+		if opts == nil {
+			opts = []string{}
+		}
+		results = append(results, PollResult{
+			PollMessageID:   p.PollMessageID,
+			ChatJID:         p.ChatJID,
+			CreatorJID:      p.CreatorJID,
+			Question:        p.Question,
+			Options:         opts,
+			SelectableCount: p.SelectableCount,
+			CreatedAt:       createdAt,
+			TotalVoters:     totalVoters,
+			Counts:          counts,
+			Votes:           voteResults,
+		})
+	}
+
+	return PollResultsResponse{
+		Success:   true,
+		PollCount: len(results),
+		Polls:     results,
+	}, nil
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -1528,6 +2441,16 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Download and ingest shared group history bundles (WhatsApp "Group Message History")
 	if bundle := unwrapMessage(msg.Message).GetMessageHistoryBundle(); bundle != nil {
 		go ingestGroupHistoryBundle(client, messageStore, chatJID, bundle, logger)
+	}
+
+	// Capture poll creation metadata (options, selectable count, secret)
+	if extractPollCreation(msg.Message) != nil {
+		storePollFromMessage(context.Background(), client, messageStore, msg.Info.ID, chatJID, msg.Info.Sender, msg.Message, nil, msg.Info.Timestamp, logger)
+	}
+
+	// Decrypt and store live poll votes (before the empty content/media skip)
+	if pollUpdate := unwrapMessage(msg.Message).GetPollUpdateMessage(); pollUpdate != nil {
+		handlePollUpdateEvent(context.Background(), client, messageStore, msg, pollUpdate, logger)
 	}
 
 	// Extract text content
@@ -2610,6 +3533,44 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for querying stored polls and decrypted votes
+	http.HandleFunc("/api/poll-results", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+		pollMessageID := strings.TrimSpace(r.URL.Query().Get("poll_message_id"))
+		query := strings.TrimSpace(r.URL.Query().Get("query"))
+
+		if r.Method == http.MethodPost && r.Body != nil {
+			var body struct {
+				ChatJID       string `json:"chat_jid"`
+				PollMessageID string `json:"poll_message_id"`
+				Query         string `json:"query"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+				if chatJID == "" {
+					chatJID = strings.TrimSpace(body.ChatJID)
+				}
+				if pollMessageID == "" {
+					pollMessageID = strings.TrimSpace(body.PollMessageID)
+				}
+				if query == "" {
+					query = strings.TrimSpace(body.Query)
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		resp, err := buildPollResultsResponse(r.Context(), client, messageStore, chatJID, pollMessageID, query)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		json.NewEncoder(w).Encode(resp)
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
@@ -3015,8 +3976,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
-				// Determine sender and timestamp early so member labels can be extracted even without text/media
+				// Determine sender and timestamp early so member labels and poll metadata can be extracted even without text/media
 				var sender string
+				var senderJID types.JID
 				isFromMe := false
 				if msg.Message.Key != nil {
 					if msg.Message.Key.FromMe != nil {
@@ -3024,13 +3986,25 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					}
 					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
 						sender = *msg.Message.Key.Participant
-					} else if isFromMe && client.Store != nil && client.Store.ID != nil {
+						senderJID, _ = types.ParseJID(sender)
+					} else if !isFromMe && msg.Message.GetParticipant() != "" {
+						sender = msg.Message.GetParticipant()
+						senderJID, _ = types.ParseJID(sender)
+					} else if isFromMe && client != nil && client.Store != nil && client.Store.ID != nil {
 						sender = client.Store.ID.User
+						senderJID = client.Store.ID.ToNonAD()
 					} else {
 						sender = jid.User
+						senderJID = jid.ToNonAD()
 					}
 				} else {
 					sender = jid.User
+					senderJID = jid.ToNonAD()
+				}
+
+				msgID := ""
+				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
+					msgID = *msg.Message.Key.ID
 				}
 
 				timestamp := time.Time{}
@@ -3045,6 +4019,49 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 							labelTS = timestamp.Unix()
 						}
 						_ = messageStore.UpsertGroupMemberTag(chatJID, sender, label.GetLabel(), labelTS)
+					}
+				}
+
+				// Capture poll creation metadata and any decrypted PollUpdates attached in history sync
+				if msg.Message.Message != nil && extractPollCreation(msg.Message.Message) != nil {
+					pollRec := storePollFromMessage(
+						context.Background(),
+						client,
+						messageStore,
+						msgID,
+						chatJID,
+						senderJID,
+						msg.Message.Message,
+						msg.Message.GetMessageSecret(),
+						timestamp,
+						logger,
+					)
+					if len(msg.Message.GetPollUpdates()) > 0 {
+						storeHistoryPollUpdates(context.Background(), client, messageStore, pollRec, chatJID, msg.Message.GetPollUpdates(), timestamp, logger)
+					}
+				} else if len(msg.Message.GetPollUpdates()) > 0 && msgID != "" {
+					if pollRec, err := messageStore.GetPoll(msgID); err == nil {
+						storeHistoryPollUpdates(context.Background(), client, messageStore, pollRec, chatJID, msg.Message.GetPollUpdates(), timestamp, logger)
+					}
+				}
+
+				// Capture standalone encrypted PollUpdateMessage in history sync (before empty content/media skip)
+				if msg.Message.Message != nil {
+					if pollUpdate := unwrapMessage(msg.Message.Message).GetPollUpdateMessage(); pollUpdate != nil {
+						evt := &events.Message{
+							Info: types.MessageInfo{
+								MessageSource: types.MessageSource{
+									Chat:     jid,
+									Sender:   senderJID,
+									IsFromMe: isFromMe,
+									IsGroup:  jid.Server == types.GroupServer,
+								},
+								ID:        msgID,
+								Timestamp: timestamp,
+							},
+							Message: msg.Message.Message,
+						}
+						handlePollUpdateEvent(context.Background(), client, messageStore, evt, pollUpdate, logger)
 					}
 				}
 
@@ -3066,12 +4083,6 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
 					continue
-				}
-
-				// Store message
-				msgID := ""
-				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
-					msgID = *msg.Message.Key.ID
 				}
 
 				if timestamp.IsZero() {

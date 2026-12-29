@@ -28,6 +28,7 @@ from whatsapp import (
     get_group_participants as whatsapp_get_group_participants,
     edit_message as whatsapp_edit_message,
     get_profile_picture as whatsapp_get_profile_picture,
+    get_poll_results as whatsapp_get_poll_results,
 )
 
 # Initialize FastMCP server
@@ -680,6 +681,32 @@ def get_profile_picture(
                     img,
                 ]
     return result
+
+
+@mcp.tool(structured_output=False)
+def get_poll_results(
+    chat_jid: Optional[str] = None,
+    poll_message_id: Optional[str] = None,
+    query: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Get captured WhatsApp poll options, per-option vote counts, and individual decrypted votes.
+
+    Args:
+        chat_jid: Optional chat JID to filter polls (e.g. "120363423453218068@g.us")
+        poll_message_id: Optional exact WhatsApp message ID of a specific poll
+        query: Optional case-insensitive substring match against the poll question
+
+    Returns:
+        A dictionary containing success, poll_count, and polls (each with poll_message_id,
+        chat_jid, creator_jid, question, options, selectable_count, created_at, total_voters,
+        counts, and votes with voter_jid, voter_phone, voter_name, selected_options, updated_at).
+    """
+    return whatsapp_get_poll_results(
+        chat_jid=chat_jid,
+        poll_message_id=poll_message_id,
+        query=query,
+    )
+
 
 if __name__ == "__main__":
     # Initialize and run the server
