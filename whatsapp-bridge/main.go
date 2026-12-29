@@ -2770,9 +2770,29 @@ func extractMemberLabel(msg *waProto.Message) *waE2E.MemberLabel {
 	return nil
 }
 
+// GetMessageAnchor returns the stored message ID, is_from_me, and timestamp for a specific message in a chat.
+func (store *MessageStore) GetMessageAnchor(chatJID, messageID string) (string, bool, time.Time, bool) {
+	var msgID string
+	var isFromMe bool
+	var ts time.Time
+	err := store.db.QueryRow(
+		`SELECT id, is_from_me, timestamp FROM messages
+		 WHERE chat_jid = ? AND id = ?`,
+		chatJID, messageID,
+	).Scan(&msgID, &isFromMe, &ts)
+	if err != nil || msgID == "" {
+		return "", false, time.Time{}, false
+	}
+	return msgID, isFromMe, ts, true
+}
+
 // requestGroupHistorySync asks the primary device for an on-demand history sync batch
-// for chatJID so participant member_label entries and message ContextInfo labels are synced.
+// for chatJID so participant member_label entries, polls, and message ContextInfo labels are synced.
 func requestGroupHistorySync(client *whatsmeow.Client, messageStore *MessageStore, chatJID string, logger waLog.Logger) error {
+	return requestGroupHistorySyncWithAnchor(client, messageStore, chatJID, "", 50, logger)
+}
+
+func requestGroupHistorySyncWithAnchor(client *whatsmeow.Client, messageStore *MessageStore, chatJID, anchorMessageID string, count int, logger waLog.Logger) error {
 	if client == nil || !client.IsConnected() {
 		return fmt.Errorf("client not connected")
 	}
@@ -2780,9 +2800,20 @@ func requestGroupHistorySync(client *whatsmeow.Client, messageStore *MessageStor
 	if err != nil || jid.Server != types.GroupServer {
 		return fmt.Errorf("invalid group JID: %s", chatJID)
 	}
-	msgID, isFromMe, ts, ok := messageStore.GetLatestMessageAnchor(chatJID)
+	if count <= 0 {
+		count = 50
+	}
+	var msgID string
+	var isFromMe bool
+	var ts time.Time
+	var ok bool
+	if anchorMessageID != "" {
+		msgID, isFromMe, ts, ok = messageStore.GetMessageAnchor(chatJID, anchorMessageID)
+	} else {
+		msgID, isFromMe, ts, ok = messageStore.GetLatestMessageAnchor(chatJID)
+	}
 	if !ok {
-		return fmt.Errorf("no message anchor in store for %s", chatJID)
+		return fmt.Errorf("no message anchor in store for %s (anchor=%q)", chatJID, anchorMessageID)
 	}
 	anchor := &types.MessageInfo{
 		MessageSource: types.MessageSource{
@@ -2793,14 +2824,14 @@ func requestGroupHistorySync(client *whatsmeow.Client, messageStore *MessageStor
 		ID:        msgID,
 		Timestamp: ts,
 	}
-	reqMsg := client.BuildHistorySyncRequest(anchor, 50)
+	reqMsg := client.BuildHistorySyncRequest(anchor, count)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if _, err := client.SendPeerMessage(ctx, reqMsg); err != nil {
 		return err
 	}
 	if logger != nil {
-		logger.Infof("Requested on-demand history sync for %s (anchor=%s)", chatJID, msgID)
+		logger.Infof("Requested on-demand history sync for %s (anchor=%s, count=%d)", chatJID, msgID, count)
 	}
 	return nil
 }
@@ -3301,18 +3332,20 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 		var req struct {
-			ChatJID string `json:"chat_jid"`
+			ChatJID         string `json:"chat_jid"`
+			AnchorMessageID string `json:"anchor_message_id"`
+			Count           int    `json:"count"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "application/json")
 		if req.ChatJID != "" {
-			err := requestGroupHistorySync(client, messageStore, req.ChatJID, client.Log)
+			err := requestGroupHistorySyncWithAnchor(client, messageStore, req.ChatJID, req.AnchorMessageID, req.Count, client.Log)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				json.NewEncoder(w).Encode(map[string]any{"success": false, "message": err.Error()})
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "Requested on-demand history sync", "chat_jid": req.ChatJID})
+			json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "Requested on-demand history sync", "chat_jid": req.ChatJID, "anchor_message_id": req.AnchorMessageID, "count": req.Count})
 			return
 		}
 		go backfillUntaggedGroups(client, messageStore, client.Log)
