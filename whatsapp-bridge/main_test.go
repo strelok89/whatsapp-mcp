@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -591,5 +592,64 @@ func TestStoreHistoryPollUpdates(t *testing.T) {
 	}
 	if len(resp.Polls[0].Votes) != 1 || resp.Polls[0].Votes[0].VoterJID != voter {
 		t.Fatalf("unexpected votes: %+v", resp.Polls[0].Votes)
+	}
+}
+
+func TestSanitizeDownloadFilename(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"01_Reel_Body_V2.STL", "01_Reel_Body_V2.STL", false},
+		{"../../etc/passwd", "passwd", false},
+		{`..\secret\file.pdf`, "file.pdf", false},
+		{"", "", true},
+		{".", "", true},
+		{"..", "", true},
+		{"bad\x00name.stl", "", true},
+	}
+	for _, tc := range cases {
+		got, err := sanitizeDownloadFilename(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("sanitizeDownloadFilename(%q) expected error, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("sanitizeDownloadFilename(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestResolveSafeStorePathUnder(t *testing.T) {
+	root := t.TempDir()
+
+	chatDir, localPath, err := resolveSafeStorePathUnder(root, "56942810628351@lid", "01_Reel_Body_V2.STL")
+	if err != nil {
+		t.Fatalf("valid path rejected: %v", err)
+	}
+	if filepath.Base(chatDir) != "56942810628351@lid" {
+		t.Fatalf("unexpected chatDir: %s", chatDir)
+	}
+	if filepath.Base(localPath) != "01_Reel_Body_V2.STL" {
+		t.Fatalf("unexpected localPath: %s", localPath)
+	}
+
+	// Device JID containing ':' should be normalized cleanly.
+	chatDir, _, err = resolveSafeStorePathUnder(root, "12345:2@s.whatsapp.net", "doc.pdf")
+	if err != nil {
+		t.Fatalf("colon JID rejected: %v", err)
+	}
+	if filepath.Base(chatDir) != "12345_2@s.whatsapp.net" {
+		t.Fatalf("expected colon replaced with underscore, got %s", chatDir)
+	}
+
+	// Traversal chat_jid values must fail.
+	for _, badJID := range []string{"", ".", "..", "../escape", `..\escape`, "a/b", "a\x00b"} {
+		if _, _, err := resolveSafeStorePathUnder(root, badJID, "ok.stl"); err == nil {
+			t.Errorf("expected error for bad chatJID %q", badJID)
+		}
 	}
 }

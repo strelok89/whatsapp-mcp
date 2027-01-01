@@ -2332,6 +2332,79 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 }
 
 // Extract media info from a message
+// sanitizeDownloadFilename strips any directory components or traversal sequences from a filename.
+func sanitizeDownloadFilename(name string) (string, error) {
+	cleaned := strings.TrimSpace(name)
+	if cleaned == "" || strings.ContainsRune(cleaned, 0) {
+		return "", fmt.Errorf("invalid empty filename")
+	}
+	normalized := strings.ReplaceAll(cleaned, "\\", "/")
+	base := path.Base(normalized)
+	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, 0) || strings.Contains(base, "/") {
+		return "", fmt.Errorf("invalid filename: %q", name)
+	}
+	return base, nil
+}
+
+// resolveSafeStorePathUnder resolves storeRoot/<sanitized chatJID>/<sanitized filename>
+// and guarantees the target path (and symlink target, if it exists) stays strictly inside storeRoot.
+func resolveSafeStorePathUnder(storeRoot, chatJID, filename string) (string, string, error) {
+	if chatJID == "" || chatJID == "." || strings.ContainsRune(chatJID, 0) ||
+		strings.Contains(chatJID, "/") || strings.Contains(chatJID, "\\") || strings.Contains(chatJID, "..") {
+		return "", "", fmt.Errorf("invalid chat_jid: %q", chatJID)
+	}
+	safeName, err := sanitizeDownloadFilename(filename)
+	if err != nil {
+		return "", "", err
+	}
+	absRoot, err := filepath.Abs(storeRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to resolve store root: %w", err)
+	}
+	chatDirName := strings.ReplaceAll(chatJID, ":", "_")
+	chatDir := filepath.Join(absRoot, chatDirName)
+	localPath := filepath.Join(chatDir, safeName)
+
+	relChat, err := filepath.Rel(absRoot, chatDir)
+	if err != nil || relChat == "." || relChat == ".." || strings.HasPrefix(relChat, ".."+string(filepath.Separator)) || filepath.IsAbs(relChat) {
+		return "", "", fmt.Errorf("chat directory escapes store root")
+	}
+	relFile, err := filepath.Rel(absRoot, localPath)
+	if err != nil || relFile == "." || relFile == ".." || strings.HasPrefix(relFile, ".."+string(filepath.Separator)) || filepath.IsAbs(relFile) {
+		return "", "", fmt.Errorf("file path escapes store root")
+	}
+	if filepath.Dir(localPath) != chatDir {
+		return "", "", fmt.Errorf("file path escapes chat directory")
+	}
+
+	evalRoot := absRoot
+	if resolvedRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		evalRoot = resolvedRoot
+	}
+	if _, err := os.Lstat(chatDir); err == nil {
+		evalChat, err := filepath.EvalSymlinks(chatDir)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to resolve chat directory: %w", err)
+		}
+		relEvalChat, err := filepath.Rel(evalRoot, evalChat)
+		if err != nil || relEvalChat == "." || relEvalChat == ".." || strings.HasPrefix(relEvalChat, ".."+string(filepath.Separator)) || filepath.IsAbs(relEvalChat) {
+			return "", "", fmt.Errorf("chat directory symlink escapes store root")
+		}
+	}
+	if _, err := os.Lstat(localPath); err == nil {
+		evalFile, err := filepath.EvalSymlinks(localPath)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to resolve media path: %w", err)
+		}
+		relEvalFile, err := filepath.Rel(evalRoot, evalFile)
+		if err != nil || relEvalFile == "." || relEvalFile == ".." || strings.HasPrefix(relEvalFile, ".."+string(filepath.Separator)) || filepath.IsAbs(relEvalFile) {
+			return "", "", fmt.Errorf("media file symlink escapes store root")
+		}
+	}
+
+	return chatDir, localPath, nil
+}
+
 func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
 	msg = unwrapMessage(msg)
 	if msg == nil {
@@ -2359,7 +2432,9 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	// Check for document message
 	if doc := msg.GetDocumentMessage(); doc != nil {
 		filename := doc.GetFileName()
-		if filename == "" {
+		if safe, err := sanitizeDownloadFilename(filename); err == nil {
+			filename = safe
+		} else {
 			filename = "document_" + time.Now().Format("20060102_150405")
 		}
 		if filepath.Ext(filename) == "" {
@@ -2609,10 +2684,6 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var fileLength uint64
 	var err error
 
-	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
-	localPath := ""
-
 	// Get media info from the database
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.GetMediaInfo(messageID, chatJID)
 
@@ -2633,18 +2704,22 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("not a media message")
 	}
 
+	// Validate chatJID and filename stay strictly within store/
+	chatDir, absPath, err := resolveSafeStorePathUnder("store", chatJID, filename)
+	if err != nil {
+		return false, "", "", "", fmt.Errorf("unsafe media path: %v", err)
+	}
+	localPath := absPath
+	filename = filepath.Base(absPath)
+
 	// Create directory for the chat if it doesn't exist
 	if err := os.MkdirAll(chatDir, 0755); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
-
-	// Get absolute path
-	absPath, err := filepath.Abs(localPath)
-	if err != nil {
-		return false, "", "", "", fmt.Errorf("failed to get absolute path: %v", err)
+	// Re-check after directory creation in case of symlink races
+	if _, _, err := resolveSafeStorePathUnder("store", chatJID, filename); err != nil {
+		return false, "", "", "", fmt.Errorf("unsafe media path: %v", err)
 	}
 
 	// Check if file already exists

@@ -1,13 +1,20 @@
 import base64
+from collections import OrderedDict
+import hashlib
 import json
 import mimetypes
 import os
 import shutil
 import sqlite3
 import subprocess
+import threading
 from typing import List, Dict, Any, Optional, Union
+from urllib.parse import unquote
 import requests
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ResourceError
+from mcp.server.fastmcp.resources import FunctionResource
+from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import AudioContent, ImageContent, TextContent
 from whatsapp import (
@@ -306,21 +313,58 @@ def send_audio_message(
         "message": status_message
     }
 
+def _int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
 STORE_DIR = os.path.realpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whatsapp-bridge", "store")
 )
 MAX_INLINE_IMAGE_BYTES = 750 * 1024
 MAX_INLINE_AUDIO_BYTES = 5 * 1024 * 1024
-MAX_RESOURCE_BYTES = 10 * 1024 * 1024
+MAX_RESOURCE_BYTES = _int_env("WHATSAPP_MAX_RESOURCE_BYTES", 10 * 1024 * 1024)
+MAX_INLINE_BASE64_BYTES = _int_env("WHATSAPP_MAX_BASE64_BYTES", 10 * 1024 * 1024)
+DEFAULT_MEDIA_CHUNK_BYTES = 256 * 1024
+MAX_MEDIA_CHUNK_BYTES = _int_env("WHATSAPP_MAX_CHUNK_BYTES", 1 * 1024 * 1024)
+MAX_HASH_FILE_BYTES = 100 * 1024 * 1024
+MAX_LISTED_RESOURCES = _int_env("WHATSAPP_MAX_LISTED_RESOURCES", 50)
+_listed_resources_lock = threading.Lock()
+_listed_resource_uris: "OrderedDict[str, None]" = OrderedDict()
 
 
 def _validate_identifier(value: str, field_name: str) -> str:
     """Reject empty or path-traversal-like identifiers."""
     if not value or not isinstance(value, str):
         raise ValueError(f"{field_name} must be a non-empty string")
-    if "\x00" in value or "/" in value or "\\" in value or ".." in value:
+    if value == "." or "\x00" in value or "/" in value or "\\" in value or ".." in value:
         raise ValueError(f"Invalid {field_name}: path traversal characters are not allowed")
     return value
+
+
+def _decode_uri_component(value: str, field_name: str) -> str:
+    """Decode percent-encoded URI segments (e.g. %40 -> @) before validation."""
+    if not value or not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a non-empty string")
+    decoded = unquote(value)
+    return _validate_identifier(decoded, field_name)
+
+
+def _sha256_file(file_path: str) -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            block = f.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _resolve_store_path(file_path: Optional[str]) -> Optional[str]:
@@ -352,6 +396,19 @@ def _guess_mime_type(file_path: str) -> str:
         ".opus": "audio/opus",
         ".mp3": "audio/mpeg",
         ".pdf": "application/pdf",
+        ".stl": "model/stl",
+        ".step": "model/step",
+        ".stp": "model/step",
+        ".3mf": "model/3mf",
+        ".obj": "model/obj",
+        ".dxf": "image/vnd.dxf",
+        ".zip": "application/zip",
+        ".gz": "application/gzip",
+        ".7z": "application/x-7z-compressed",
+        ".json": "application/json",
+        ".csv": "text/csv",
+        ".txt": "text/plain",
+        ".bin": "application/octet-stream",
     }
     if ext in overrides:
         return overrides[ext]
@@ -515,20 +572,83 @@ def _transcribe_audio_via_bridge(message_id: str, chat_jid: str) -> tuple[Option
         return None, str(e)
 
 
-@mcp.resource("whatsapp://media/{chat_jid}/{message_id}")
-def read_media_resource(chat_jid: str, message_id: str) -> bytes:
-    """Read downloaded WhatsApp media bytes for a message via MCP resources."""
-    _validate_identifier(chat_jid, "chat_jid")
-    _validate_identifier(message_id, "message_id")
-    file_path = whatsapp_download_media(message_id, chat_jid)
+def _register_downloaded_resource(
+    chat_jid: str,
+    message_id: str,
+    safe_path: str,
+    mime_type: str,
+    size_bytes: int,
+) -> None:
+    """Expose a downloaded file in resources/list (bounded LRU) for proxies that ignore templates."""
+    if size_bytes > MAX_RESOURCE_BYTES:
+        return
+    uri = f"whatsapp://media/{chat_jid}/{message_id}"
+    filename = os.path.basename(safe_path)
+
+    def _read_bytes() -> bytes:
+        data, _ = _load_media_resource(chat_jid, message_id)
+        return data
+
+    resource = FunctionResource(
+        uri=uri,  # type: ignore[arg-type]
+        name=filename,
+        description=f"Downloaded WhatsApp media ({mime_type}, {size_bytes} bytes)",
+        mime_type=mime_type,
+        fn=_read_bytes,
+    )
+    with _listed_resources_lock:
+        if uri in _listed_resource_uris:
+            _listed_resource_uris.move_to_end(uri)
+        else:
+            _listed_resource_uris[uri] = None
+        mcp._resource_manager._resources[uri] = resource
+        while len(_listed_resource_uris) > MAX_LISTED_RESOURCES:
+            oldest_uri, _ = _listed_resource_uris.popitem(last=False)
+            mcp._resource_manager._resources.pop(oldest_uri, None)
+
+
+def _load_media_resource(chat_jid: str, message_id: str) -> tuple[bytes, str]:
+    """Resolve, validate, and read media bytes + MIME type for a message."""
+    clean_chat_jid = _decode_uri_component(chat_jid, "chat_jid")
+    clean_message_id = _decode_uri_component(message_id, "message_id")
+    file_path = whatsapp_download_media(clean_message_id, clean_chat_jid)
     safe_path = _resolve_store_path(file_path)
     if not safe_path:
         raise ValueError("Media not found or outside allowed store directory")
     size = os.path.getsize(safe_path)
     if size > MAX_RESOURCE_BYTES:
         raise ValueError(f"Media file exceeds {MAX_RESOURCE_BYTES} byte limit ({size} bytes)")
+    mime_type = _guess_mime_type(safe_path)
     with open(safe_path, "rb") as f:
-        return f.read()
+        return f.read(), mime_type
+
+
+@mcp.resource(
+    "whatsapp://media/{chat_jid}/{message_id}",
+    mime_type="application/octet-stream",
+)
+def read_media_resource(chat_jid: str, message_id: str) -> bytes:
+    """Read downloaded WhatsApp media bytes for a message via MCP resources."""
+    data, _ = _load_media_resource(chat_jid, message_id)
+    return data
+
+
+@mcp._mcp_server.read_resource()
+async def _read_resource_with_mime(uri) -> list[ReadResourceContents]:
+    """Return accurate MIME type for whatsapp://media/ resources while delegating others."""
+    uri_str = str(uri)
+    prefix = "whatsapp://media/"
+    if uri_str.startswith(prefix):
+        rest = uri_str[len(prefix):]
+        parts = rest.split("/")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ResourceError(f"Invalid WhatsApp media URI: {uri_str}")
+        try:
+            data, mime_type = _load_media_resource(parts[0], parts[1])
+            return [ReadResourceContents(content=data, mime_type=mime_type)]
+        except Exception as e:
+            raise ResourceError(str(e))
+    return list(await mcp.read_resource(uri))
 
 
 @mcp.tool(structured_output=False)
@@ -549,13 +669,17 @@ def download_media(
             JPEG keyframe thumbnail for videos when ffmpeg is available.
         transcribe: If True (default) and the media is audio, return a server-side
             `transcript` string directly in the JSON response (and cache it in DB).
-        return_base64: If True and the media is audio (up to 5 MiB), include
-            `audio_base64` directly in the JSON response.
+        return_base64: If True and the media file is within the configured size cap
+            (`WHATSAPP_MAX_BASE64_BYTES`, default 10 MiB), include `data_base64`
+            (and `sha256`) directly in the JSON response for any media/document type.
+            For audio files, `audio_base64` is also populated for backwards compatibility.
+            For larger files, use `read_media_chunk`.
 
     Returns:
         Metadata containing success, message, file_path, mime_type, size_bytes,
         resource_uri (`whatsapp://media/{chat_jid}/{message_id}`), plus `transcript`
-        for audio (when transcribe=True), `audio_base64` (when return_base64=True),
+        for audio (when transcribe=True), `data_base64` and `sha256` (when
+        return_base64=True and within cap), `audio_base64` for audio (back-compat),
         and inline ImageContent or AudioContent when inline=True.
     """
     try:
@@ -578,6 +702,7 @@ def download_media(
 
     mime_type = _guess_mime_type(safe_path)
     size_bytes = os.path.getsize(safe_path)
+    _register_downloaded_resource(chat_jid, message_id, safe_path, mime_type, size_bytes)
     meta: Dict[str, Any] = {
         "success": True,
         "message": "Media downloaded successfully",
@@ -587,19 +712,32 @@ def download_media(
         "resource_uri": f"whatsapp://media/{chat_jid}/{message_id}",
     }
 
-    if mime_type.startswith("audio/"):
-        if transcribe:
-            transcript, err = _transcribe_audio_via_bridge(message_id, chat_jid)
-            if transcript:
-                meta["transcript"] = transcript
-            elif err:
-                meta["transcript_error"] = err
-        if return_base64:
-            if size_bytes <= MAX_INLINE_AUDIO_BYTES:
-                with open(safe_path, "rb") as f:
-                    meta["audio_base64"] = base64.b64encode(f.read()).decode("ascii")
-            else:
-                meta["audio_base64_error"] = f"Audio exceeds {MAX_INLINE_AUDIO_BYTES} byte limit"
+    if mime_type.startswith("audio/") and transcribe:
+        transcript, err = _transcribe_audio_via_bridge(message_id, chat_jid)
+        if transcript:
+            meta["transcript"] = transcript
+        elif err:
+            meta["transcript_error"] = err
+
+    if return_base64:
+        if size_bytes <= MAX_INLINE_BASE64_BYTES:
+            with open(safe_path, "rb") as f:
+                raw_bytes = f.read()
+            encoded = base64.b64encode(raw_bytes).decode("ascii")
+            meta["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+            meta["data_base64"] = encoded
+            if mime_type.startswith("audio/"):
+                meta["audio_base64"] = encoded
+        else:
+            err_msg = (
+                f"Media exceeds {MAX_INLINE_BASE64_BYTES} byte limit "
+                f"({size_bytes} bytes); use read_media_chunk to fetch in chunks"
+            )
+            meta["data_base64_error"] = err_msg
+            if size_bytes <= MAX_HASH_FILE_BYTES:
+                meta["sha256"] = _sha256_file(safe_path)
+            if mime_type.startswith("audio/"):
+                meta["audio_base64_error"] = err_msg
 
     if inline:
         if mime_type.startswith("image/"):
@@ -619,6 +757,79 @@ def download_media(
                 return [TextContent(type="text", text=json.dumps(meta)), thumb_content]
 
     return meta
+
+
+@mcp.tool(structured_output=False)
+def read_media_chunk(
+    message_id: str,
+    chat_jid: str,
+    offset: int = 0,
+    length: int = DEFAULT_MEDIA_CHUNK_BYTES,
+) -> Dict[str, Any]:
+    """Read a base64-encoded byte range from a downloaded WhatsApp media file.
+
+    Use this to transfer large documents or binaries (e.g. STLs, PDFs, ZIPs) in
+    chunks when they exceed the inline base64 cap or when MCP resources are
+    unavailable through a proxy.
+
+    Args:
+        message_id: The ID of the message containing the media
+        chat_jid: The JID of the chat containing the message
+        offset: Starting byte offset (0-indexed, default 0)
+        length: Number of bytes to read (default 262144, capped at WHATSAPP_MAX_CHUNK_BYTES / 1 MiB)
+
+    Returns:
+        Dictionary with success, message_id, chat_jid, file_path, mime_type,
+        size_bytes, offset, bytes_read, next_offset, eof, chunk_sha256, optional
+        sha256 (included when offset == 0 and file <= 100 MiB), and data_base64.
+    """
+    try:
+        _validate_identifier(message_id, "message_id")
+        _validate_identifier(chat_jid, "chat_jid")
+    except ValueError as e:
+        return {"success": False, "message": str(e)}
+
+    if offset < 0:
+        return {"success": False, "message": "offset must be >= 0"}
+    if length <= 0:
+        return {"success": False, "message": "length must be > 0"}
+
+    file_path = whatsapp_download_media(message_id, chat_jid)
+    safe_path = _resolve_store_path(file_path)
+    if not safe_path:
+        return {"success": False, "message": "Failed to locate or download media"}
+
+    size_bytes = os.path.getsize(safe_path)
+    if offset > size_bytes:
+        return {
+            "success": False,
+            "message": f"offset {offset} exceeds file size {size_bytes}",
+            "size_bytes": size_bytes,
+        }
+
+    read_len = min(length, MAX_MEDIA_CHUNK_BYTES)
+    with open(safe_path, "rb") as f:
+        f.seek(offset)
+        chunk = f.read(read_len)
+
+    next_offset = offset + len(chunk)
+    result: Dict[str, Any] = {
+        "success": True,
+        "message_id": message_id,
+        "chat_jid": chat_jid,
+        "file_path": safe_path,
+        "mime_type": _guess_mime_type(safe_path),
+        "size_bytes": size_bytes,
+        "offset": offset,
+        "bytes_read": len(chunk),
+        "next_offset": next_offset,
+        "eof": next_offset >= size_bytes,
+        "chunk_sha256": hashlib.sha256(chunk).hexdigest(),
+        "data_base64": base64.b64encode(chunk).decode("ascii"),
+    }
+    if offset == 0 and size_bytes <= MAX_HASH_FILE_BYTES:
+        result["sha256"] = _sha256_file(safe_path)
+    return result
 
 @mcp.tool(structured_output=False)
 def get_group_participants(chat_jid: str) -> Dict[str, Any]:
